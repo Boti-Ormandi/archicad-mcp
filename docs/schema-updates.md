@@ -38,25 +38,24 @@ The cache, check state, and persistent lock live under the operating system's us
 
 ## Updating the packaged Tapir snapshot
 
-A packaged baseline change is a maintainer release operation. The provenance constants in `src/archicad_mcp/schemas/tapir_source.py` identify the provider version, exact upstream commit, pinned license, and SHA-256 of both documentation inputs. Review and update those pins before generating a new baseline.
+The tracked snapshot is the sole version, commit, and input-hash pin. The maintainer tool uses the same bounded GitHub acquisition, license verification, transform, and registry validation as the runtime updater, without touching the runtime cache.
 
-Download the two documentation inputs at the reviewed upstream commit and run:
+The **Update packaged Tapir** workflow checks the highest stable release daily (04:17 UTC). It generates from current `master`, proposes only the changed Tapir snapshot using a repository-scoped GitHub App, and waits for all four required CI jobs on the exact PR head and base. CI independently reproduces the highest release and validates monotonicity against the base. The updater acquires the highest stable release again immediately before requesting a squash merge guarded by the exact head SHA. Routine successful updates need no human approval. Repository-wide auto-merge is not enabled; an unsuccessful check or changed head, base, or upstream release leaves the PR unmerged.
+
+A superseded verified bot PR is retired; an unchanged bot candidate with failed CI is closed and reopened once on the next run to request fresh checks. If generation fails, the last good packaged baseline remains in place. If the workflow is delayed, disabled after inactivity, or fails, inspect the Actions run, re-enable the schedule if needed, and dispatch from `master` with `gh workflow run tapir-update.yml --ref master`. Do not bypass required checks or manually merge an outdated candidate. A branch left after an interrupted push/PR operation or failed guarded cleanup needs inspection before deletion.
+
+From the repository root:
 
 ```bash
-uv run python scripts/generate_tapir_snapshot.py \
-    command_definitions.js common_schema_definitions.js \
-    --output src/archicad_mcp/schemas/tapir.json
+uv run --frozen python scripts/generate_tapir_snapshot.py update
+uv run --frozen python scripts/generate_tapir_snapshot.py check
+uv run --frozen python scripts/generate_tapir_snapshot.py check --latest
 ```
 
-The generator performs no Git, network, submodule, or package operation. It verifies the input hashes before parsing, never executes JavaScript, rejects malformed or ambiguous input, validates the resulting registry, and emits deterministic UTF-8 JSON with embedded provenance.
+- `update` acquires the highest stable release unconditionally and atomically replaces the tracked snapshot only for a strictly newer, fully validated candidate. Identical current bytes are a no-op; rollback, moved tags, changed input hashes for the same version, and other validation failures leave the existing snapshot unchanged.
+- `check` fetches the two documentation inputs and license at the immutable recorded commit, verifies the recorded hashes, and requires byte-identical reproduction. It does not assert freshness.
+- `check --latest` regenerates from the highest stable release and requires exact equality with the tracked snapshot. For a generated update, `check --latest --base PATH` also verifies that the candidate is identical to or strictly newer than the validated base snapshot.
 
-Review a baseline update as one change:
-
-1. Verify the stable upstream tag, peeled commit, input hashes, and license bytes.
-2. Update the packaged provenance pins.
-3. Generate the snapshot from the exact pinned inputs.
-4. Review the generated diff and embedded `_metadata`.
-5. Run the generator, registry, updater, cache, MCP protocol, and full repository checks.
-6. Include the baseline and its provenance changes in the same reviewed release.
+Both checks are read-only. These maintainer commands perform independent upstream verification regardless of the runtime offline or automatic-update settings. The fixed upstream MIT notice is shipped as `LICENSE.tapir`; a change to the upstream license requires separate review.
 
 Routine development and end-user setup must not rewrite these files or require an upstream checkout, Git submodule, or manual schema generation.

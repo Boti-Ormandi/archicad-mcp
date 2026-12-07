@@ -29,7 +29,6 @@ concurrency:
   queue: max
 
 env:
-  DIST_ARTIFACT_NAME: release-dist-${{ github.run_id }}
   UV_VERSION: "0.12.5"
   TWINE_VERSION: "7.0.0"
 
@@ -43,75 +42,32 @@ jobs:
     outputs:
       artifact_digest: ${{ steps.lineage.outputs.artifact_digest }}
       artifact_id: ${{ steps.lineage.outputs.artifact_id }}
-      artifact_set_sha256: ${{ steps.verify.outputs.artifact_set_sha256 }}
+      artifact_name: ${{ steps.artifact.outputs.name }}
+      artifact_set_sha256: ${{ steps.verify.outputs.artifact_set_sha256 || steps.existing.outputs.artifact_set_sha256 }}
       release_kind: ${{ steps.source.outputs.release_kind }}
       source_sha: ${{ steps.source.outputs.source_sha }}
       tag: ${{ steps.source.outputs.tag }}
       tag_object_sha: ${{ steps.source.outputs.tag_object_sha }}
-      version: ${{ steps.verify.outputs.version }}
+      version: ${{ steps.verify.outputs.version || steps.existing.outputs.version }}
+      wheel: ${{ steps.verify.outputs.wheel || steps.existing.outputs.wheel }}
+      sdist: ${{ steps.verify.outputs.sdist || steps.existing.outputs.sdist }}
 
     steps:
-      - name: Validate dispatch and extract the release body
+      - name: Validate dispatch mode and ref before checkout
         id: dispatch
         shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          REQUESTED_REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
-          python - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          marker_prefix = "<!-- archicad-mcp-release-transaction:"
-          stable_tag = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-          commit_sha = re.compile(r"^[0-9a-f]{40}$")
-
-          if os.environ.get("GITHUB_REF") != "refs/heads/master":
-              raise SystemExit("Release dispatches must use the workflow from master.")
-          with Path(os.environ["GITHUB_EVENT_PATH"]).open(encoding="utf-8") as stream:
-              event = json.load(stream)
-          inputs = event.get("inputs")
-          if not isinstance(inputs, dict):
-              raise SystemExit("The dispatch event has no valid inputs object.")
-          mode = inputs.get("mode")
-          requested_ref = inputs.get("ref")
-          body = inputs.get("release_body", "")
-          if not all(isinstance(value, str) for value in (mode, requested_ref, body)):
-              raise SystemExit("Release dispatch inputs must be strings.")
-
-          if mode == "production":
-              if stable_tag.fullmatch(requested_ref) is None:
-                  raise SystemExit("Production requires an exact stable vX.Y.Z tag.")
-              try:
-                  body_bytes = body.encode("utf-8", errors="strict")
-              except UnicodeEncodeError as exc:
-                  raise SystemExit("The production release body is not valid UTF-8 text.") from exc
-              if not body or body.isspace():
-                  raise SystemExit("Production requires a nonempty release body.")
-              if len(body_bytes) > 60 * 1024:
-                  raise SystemExit("The production release body exceeds 60 KiB in UTF-8.")
-              if "\r" in body or "\x7f" in body or any(
-                  ord(character) < 32 and character not in {"\n", "\t"}
-                  for character in body
-              ):
-                  raise SystemExit("The production release body contains unsupported controls.")
-              if marker_prefix in body:
-                  raise SystemExit("The production release body contains a reserved marker.")
-          elif mode == "testpypi":
-              if commit_sha.fullmatch(requested_ref) is None:
-                  raise SystemExit("TestPyPI requires an exact lowercase 40-character SHA.")
-              if body != "":
-                  raise SystemExit("TestPyPI dispatches must not supply a release body.")
-          else:
-              raise SystemExit("Unsupported release mode.")
-
-          (Path(os.environ["RUNNER_TEMP"]) / "release-body.md").write_bytes(
-              body.encode("utf-8", errors="strict")
-          )
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as output:
-              output.write(f"mode={mode}\n")
-              output.write(f"requested_ref={requested_ref}\n")
-          PY
+          [[ "$GITHUB_REF" == "refs/heads/master" ]]
+          case "$MODE" in
+            production) [[ "$REQUESTED_REF" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ;;
+            testpypi) [[ "$REQUESTED_REF" =~ ^[0-9a-f]{40}$ ]] ;;
+            *) exit 1 ;;
+          esac
+          printf 'mode=%s\nrequested_ref=%s\n' "$MODE" "$REQUESTED_REF" >> "$GITHUB_OUTPUT"
 
       - name: Check out the validated source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -127,99 +83,92 @@ jobs:
           python-version: "3.11"
 
       - name: Install pinned release tools
-        run: python -m pip install --disable-pip-version-check "uv==$UV_VERSION" "twine==$TWINE_VERSION"
+        run: python -m pip install --disable-pip-version-check "uv==$UV_VERSION" "twine==$TWINE_VERSION" "packaging==26.3"
 
-      - name: Bootstrap and verify the exact release source
+      - name: Validate release body and exact source
         id: source
         shell: bash
         env:
-          VALIDATED_MODE: ${{ steps.dispatch.outputs.mode }}
-          VALIDATED_REF: ${{ steps.dispatch.outputs.requested_ref }}
+          MODE: ${{ steps.dispatch.outputs.mode }}
+          REQUESTED_REF: ${{ steps.dispatch.outputs.requested_ref }}
         run: |
           set -euo pipefail
+          python scripts/release_operations.py prepare-dispatch --mode "$MODE" --ref "$REQUESTED_REF"
           head_sha="$(git rev-parse HEAD)"
-          if [[ "$VALIDATED_MODE" == "production" ]]; then
-            tag_ref="refs/release-validation/bootstrap/tag"
-            master_ref="refs/release-validation/bootstrap/master"
-            git fetch --atomic --no-tags origin \
-              "+refs/tags/$VALIDATED_REF:$tag_ref" \
-              "+refs/heads/master:$master_ref"
-            tag_object_sha="$(git rev-parse --verify "$tag_ref")"
-            if [[ "$(git cat-file -t "$tag_object_sha")" != "tag" ]]; then
-              echo "Production requires an annotated tag object, not a lightweight tag." >&2
-              exit 1
-            fi
-            tag_commit_sha="$(git rev-parse --verify "$tag_ref^{commit}")"
-            if [[ "$tag_commit_sha" != "$head_sha" ]]; then
-              echo "The remote tag does not peel to the checked-out source." >&2
-              exit 1
-            fi
-            if ! git merge-base --is-ancestor "$head_sha" "$master_ref"; then
-              echo "The release source is not reachable from current origin/master." >&2
-              exit 1
-            fi
-            {
-              printf 'release_kind=production\n'
-              printf 'source_sha=%s\n' "$head_sha"
-              printf 'tag=%s\n' "$VALIDATED_REF"
-              printf 'tag_object_sha=%s\n' "$tag_object_sha"
-            } >> "$GITHUB_OUTPUT"
-          elif [[ "$VALIDATED_MODE" == "testpypi" && "$head_sha" == "$VALIDATED_REF" ]]; then
-            {
-              printf 'release_kind=testpypi\n'
-              printf 'source_sha=%s\n' "$head_sha"
-              printf 'tag=\n'
-              printf 'tag_object_sha=\n'
-            } >> "$GITHUB_OUTPUT"
+          if [[ "$MODE" == "production" ]]; then
+            python scripts/release_operations.py verify-source --tag "$REQUESTED_REF" \
+              --source-sha "$head_sha" --github-output "$GITHUB_OUTPUT"
+            printf 'tag=%s\n' "$REQUESTED_REF" >> "$GITHUB_OUTPUT"
           else
-            echo "The checked-out source does not match the validated dispatch." >&2
-            exit 1
+            test "$head_sha" = "$REQUESTED_REF"
+            printf 'source_sha=%s\ntag=\ntag_object_sha=\n' "$head_sha" >> "$GITHUB_OUTPUT"
           fi
+          printf 'release_kind=%s\n' "$MODE" >> "$GITHUB_OUTPUT"
+
+      - name: Bind the retained artifact to the exact source
+        id: artifact
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          TAG_OBJECT_SHA: ${{ steps.source.outputs.tag_object_sha }}
+        run: printf 'name=release-dist-%s-%s%s\n' "$GITHUB_RUN_ID" "$SOURCE_SHA" "${TAG_OBJECT_SHA:+-$TAG_OBJECT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Discover an existing immutable artifact for this run
         id: existing
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+          ARTIFACT_NAME: ${{ steps.artifact.outputs.name }}
         run: |
+          args=()
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=(--expected-version "${RELEASE_TAG#v}")
+          fi
           python scripts/release_operations.py reuse-run-artifact \
+            --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --dist-dir dist --github-output "$GITHUB_OUTPUT" "${args[@]}"
+
+      - name: Require exact-source successful master CI for a new production build
+        if: steps.existing.outputs.found != 'true' && steps.source.outputs.release_kind == 'production'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          python scripts/release_operations.py verify-ci \
             --repository "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" \
-            --artifact-name "$DIST_ARTIFACT_NAME" \
-            --expected-workflow-head-sha "${{ github.sha }}" \
-            --dist-dir dist \
-            --github-output "$GITHUB_OUTPUT"
+            --source-sha "$SOURCE_SHA"
 
-      - name: Verify dependency lock
-        run: uv lock --check
-
-      - name: Sync frozen release-quality dependencies
-        run: uv sync --frozen --all-extras --dev
-
-      - name: Lint source and release tooling
-        run: uv run ruff check src tests scripts
-
-      - name: Check source and release tooling formatting
-        run: uv run ruff format --check src tests scripts
-
-      - name: Type check product source
-        run: uv run mypy src
-
-      - name: Type check release tooling
-        run: uv run mypy --explicit-package-bases scripts/verify_release_artifacts.py scripts/release_operations.py tests/unit/test_release_artifacts.py tests/unit/test_release_operations.py
-
-      - name: Run non-integration tests
+      - name: Quality for a new TestPyPI build
+        if: steps.existing.outputs.found != 'true' && steps.source.outputs.release_kind == 'testpypi'
+        shell: bash
         env:
           ARCHICAD_MCP_OFFLINE: "1"
-        run: uv run pytest -q -m "not integration"
-
-      - name: Recheck production source immediately before building
-        if: steps.existing.outputs.found != 'true' && steps.source.outputs.release_kind == 'production'
+          MYPYPATH: src
         run: |
-          python scripts/release_operations.py verify-source \
-            --repository-dir . \
-            --tag "${{ steps.source.outputs.tag }}" \
-            --source-sha "${{ steps.source.outputs.source_sha }}" \
-            --expected-tag-object-sha "${{ steps.source.outputs.tag_object_sha }}"
+          uv lock --check
+          uv sync --frozen --all-extras --dev
+          uv run --no-sync ruff check src tests scripts
+          uv run --no-sync ruff format --check src tests scripts
+          uv run --no-sync mypy --explicit-package-bases src scripts
+          uv run --no-sync pytest -q -m "not integration"
+
+      - name: Require an empty package index before a new build
+        if: steps.existing.outputs.found != 'true'
+        id: preflight
+        env:
+          RELEASE_KIND: ${{ steps.source.outputs.release_kind }}
+          RELEASE_TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          if [[ "$RELEASE_KIND" == "production" ]]; then
+            index=pypi
+            version="${RELEASE_TAG#v}"
+          else
+            index=testpypi
+            version="$(uv run --no-project --with-requirements requirements/build.txt python -m hatchling version)"
+          fi
+          python scripts/release_operations.py require-empty-index --repository "$index" --version "$version"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Build the constrained wheel and source distribution once
         if: steps.existing.outputs.found != 'true'
@@ -235,23 +184,22 @@ jobs:
             --out-dir dist
 
       - name: Verify embedded metadata and artifact identity
+        if: steps.existing.outputs.found != 'true'
         id: verify
         env:
           RELEASE_KIND: ${{ steps.source.outputs.release_kind }}
           RELEASE_TAG: ${{ steps.source.outputs.tag }}
+          EXPECTED_VERSION: ${{ steps.preflight.outputs.version }}
         run: |
           set -euo pipefail
-          args=(
-            --dist-dir dist
-            --project-name archicad-mcp
-            --github-output "$GITHUB_OUTPUT"
-          )
+          args=(--dist-dir dist --expected-version "$EXPECTED_VERSION" --github-output "$GITHUB_OUTPUT")
           if [[ "$RELEASE_KIND" == "production" ]]; then
             args+=(--tag "$RELEASE_TAG")
           fi
-          python scripts/verify_release_artifacts.py "${args[@]}"
+          python -m scripts.verify_release_artifacts "${args[@]}"
 
       - name: Check distribution descriptions
+        if: steps.existing.outputs.found != 'true'
         run: twine check --strict dist/*
 
       - name: Upload the immutable release artifact set once
@@ -259,7 +207,7 @@ jobs:
         id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ env.DIST_ARTIFACT_NAME }}
+          name: ${{ steps.artifact.outputs.name }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -296,6 +244,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
     env:
       UV_LINK_MODE: copy
 
@@ -314,172 +265,26 @@ jobs:
       - name: Install uv 0.12.5
         run: python -m pip install --disable-pip-version-check "uv==$UV_VERSION"
 
-      - name: Download the exact release artifact ID
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
-          path: dist/
-          digest-mismatch: error
-
-      - name: Reverify downloaded artifact identity and product digest
-        id: verify
+      - name: Download and verify the exact immutable release artifacts
         env:
-          EXPECTED_ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
-          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+          ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          set -euo pipefail
-          args=(
-            --dist-dir dist
-            --project-name archicad-mcp
-            --expected-version "$EXPECTED_VERSION"
-            --github-output "$GITHUB_OUTPUT"
-          )
-          if [[ -n "$RELEASE_TAG" ]]; then
-            args+=(--tag "$RELEASE_TAG")
-          fi
-          python scripts/verify_release_artifacts.py "${args[@]}"
-          actual="$(awk -F= '$1 == "artifact_set_sha256" { value=$2 } END { print value }' "$GITHUB_OUTPUT")"
-          test "$actual" = "$EXPECTED_ARTIFACT_SET"
+          python scripts/release_operations.py reuse-run-artifact \
+            --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
+            --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
+            --dist-dir dist --github-output "$GITHUB_OUTPUT"
 
-      - name: Install the wheel in a clean external environment
+      - name: Smoke installed artifacts offline
         env:
-          WHEEL_NAME: ${{ steps.verify.outputs.wheel }}
-        run: |
-          set -euo pipefail
-          uv lock --check
-
-          venv_dir="$RUNNER_TEMP/archicad-mcp-release-venv"
-          requirements="$RUNNER_TEMP/archicad-mcp-runtime.txt"
-          wheelhouse="$RUNNER_TEMP/archicad-mcp-runtime-wheels"
-          smoke_cwd="$RUNNER_TEMP/archicad-mcp-release-cwd"
-          mkdir "$wheelhouse" "$smoke_cwd"
-
-          uv export --frozen --no-dev --no-emit-project --format requirements.txt --output-file "$requirements"
-          python -m pip download --disable-pip-version-check --require-hashes --only-binary=:all: --dest "$wheelhouse" --requirement "$requirements"
-          uv venv "$venv_dir" --python "$(command -v python)" --offline
-          uv pip sync --python "$venv_dir/bin/python" --offline --no-index --find-links "$wheelhouse" --require-hashes "$requirements"
-          uv pip install --python "$venv_dir/bin/python" --offline --no-deps "$GITHUB_WORKSPACE/dist/$WHEEL_NAME"
-
-          {
-            printf 'SMOKE_PYTHON=%s\n' "$venv_dir/bin/python"
-            printf 'SMOKE_CONSOLE=%s\n' "$venv_dir/bin/archicad-mcp"
-            printf 'SMOKE_CWD=%s\n' "$smoke_cwd"
-            printf 'SMOKE_EXPECTED_VERSION=%s\n' "${{ needs.build.outputs.version }}"
-          } >> "$GITHUB_ENV"
-
-      - name: Smoke installed package, command, and offline doctor
-        env:
-          ARCHICAD_MCP_OFFLINE: "1"
-          PYTHONNOUSERSITE: "1"
-          PYTHONSAFEPATH: "1"
-        run: |
-          set -euo pipefail
-          cd "$SMOKE_CWD"
-
-          "$SMOKE_PYTHON" - <<'PY'
-          import os
-          import sys
-          from importlib.metadata import distribution
-          from pathlib import Path
-
-          import archicad_mcp
-
-          installed = distribution("archicad-mcp")
-          assert installed.version == os.environ["SMOKE_EXPECTED_VERSION"]
-          prefix = Path(sys.prefix).resolve()
-          module_path = Path(archicad_mcp.__file__).resolve()
-          assert module_path.is_relative_to(prefix), (module_path, prefix)
-          scripts = [
-              (entry.name, entry.value)
-              for entry in installed.entry_points
-              if entry.group == "console_scripts"
-          ]
-          assert scripts == [("archicad-mcp", "archicad_mcp.cli:main")], scripts
-          PY
-
-          "$SMOKE_CONSOLE" --help >/dev/null
-          version_output="$("$SMOKE_CONSOLE" --version)"
-          test "$version_output" = "archicad-mcp $SMOKE_EXPECTED_VERSION"
-
-          doctor_json="$("$SMOKE_CONSOLE" doctor --json)"
-          DOCTOR_JSON="$doctor_json" "$SMOKE_PYTHON" - <<'PY'
-          import json
-          import os
-
-          payload = json.loads(os.environ["DOCTOR_JSON"])
-          codes = {check["code"] for check in payload["checks"]}
-          assert payload["status"] == "warning"
-          assert {"PACKAGE_IMPORT_OK", "SCHEMA_READ_OK", "ARCHICAD_NOT_FOUND"} <= codes
-          PY
-
-          status_json="$($SMOKE_CONSOLE schemas status --json)"
-          STATUS_JSON="$status_json" "$SMOKE_PYTHON" - <<'PY'
-          import json
-          import os
-
-          payload = json.loads(os.environ["STATUS_JSON"])
-          assert isinstance(payload, dict) and bool(payload), payload
-          PY
-
-      - name: Smoke modern stdio initialization and exact tool catalog
-        env:
-          ARCHICAD_MCP_OFFLINE: "1"
-          PYTHONNOUSERSITE: "1"
-          PYTHONSAFEPATH: "1"
-        run: |
-          set -euo pipefail
-          cd "$SMOKE_CWD"
-
-          "$SMOKE_PYTHON" - <<'PY'
-          import asyncio
-          import os
-
-          from mcp.client import Client
-          from mcp.client.stdio import StdioServerParameters, stdio_client
-
-          EXPECTED_TOOLS = {
-              "list_instances",
-              "get_docs",
-              "get_properties",
-              "execute_script",
-          }
-
-
-          async def main() -> None:
-              child_env = {
-                  "ARCHICAD_MCP_OFFLINE": "1",
-                  "HOME": os.environ["HOME"],
-                  "PATH": os.environ["PATH"],
-                  "PYTHONPATH": "",
-                  "PYTHONNOUSERSITE": "1",
-                  "PYTHONSAFEPATH": "1",
-              }
-              parameters = StdioServerParameters(
-                  command=os.environ["SMOKE_CONSOLE"],
-                  cwd=os.environ["SMOKE_CWD"],
-                  env=child_env,
-              )
-              async with Client(
-                  stdio_client(parameters),
-                  read_timeout_seconds=30,
-              ) as client:
-                  assert client.protocol_version
-                  tools = await client.list_tools()
-                  assert len(tools.tools) == 4
-                  assert {tool.name for tool in tools.tools} == EXPECTED_TOOLS
-
-                  docs = await client.call_tool("get_docs")
-                  assert not docs.is_error
-                  assert docs.structured_content is not None
-                  assert docs.structured_content["provider_counts"] == {
-                      "native": 73,
-                      "tapir": 236,
-                  }
-
-
-          asyncio.run(main())
-          PY
+          VERSION: ${{ needs.build.outputs.version }}
+        run: python scripts/smoke_installed.py --dist-dir dist --version "$VERSION"
 
   publish-testpypi:
     if: needs.build.outputs.release_kind == 'testpypi'
@@ -492,6 +297,7 @@ jobs:
       name: testpypi
       url: https://test.pypi.org/p/archicad-mcp
     permissions:
+      actions: read
       contents: read
       id-token: write
 
@@ -507,26 +313,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Download the verified release artifact ID
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
-          path: dist/
-          digest-mismatch: error
-
-      - name: Reverify TestPyPI artifact identity and product digest
-        id: verify
+      - name: Download and verify the exact immutable release artifacts
         env:
-          EXPECTED_ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+          ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          set -euo pipefail
-          python scripts/verify_release_artifacts.py \
-            --dist-dir dist \
-            --project-name archicad-mcp \
-            --expected-version "${{ needs.build.outputs.version }}" \
-            --github-output "$GITHUB_OUTPUT"
-          actual="$(awk -F= '$1 == "artifact_set_sha256" { value=$2 } END { print value }' "$GITHUB_OUTPUT")"
-          test "$actual" = "$EXPECTED_ARTIFACT_SET"
+          python scripts/release_operations.py reuse-run-artifact \
+            --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
+            --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
+            --dist-dir dist --github-output "$GITHUB_OUTPUT"
 
       - name: Reconcile TestPyPI and stage only missing exact files
         id: plan
@@ -536,8 +337,8 @@ jobs:
             --project-name archicad-mcp \
             --version "${{ needs.build.outputs.version }}" \
             --dist-dir dist \
-            --wheel "${{ steps.verify.outputs.wheel }}" \
-            --sdist "${{ steps.verify.outputs.sdist }}" \
+            --wheel "${{ needs.build.outputs.wheel }}" \
+            --sdist "${{ needs.build.outputs.sdist }}" \
             --publish-dir publish-dist \
             --github-output "$GITHUB_OUTPUT"
 
@@ -557,8 +358,8 @@ jobs:
             --project-name archicad-mcp \
             --version "${{ needs.build.outputs.version }}" \
             --dist-dir dist \
-            --wheel "${{ steps.verify.outputs.wheel }}" \
-            --sdist "${{ steps.verify.outputs.sdist }}" \
+            --wheel "${{ needs.build.outputs.wheel }}" \
+            --sdist "${{ needs.build.outputs.sdist }}" \
             --require-complete \
             --attempts 13 \
             --retry-delay 10
@@ -574,6 +375,7 @@ jobs:
       name: pypi
       url: https://pypi.org/p/archicad-mcp
     permissions:
+      actions: read
       contents: read
       id-token: write
 
@@ -591,12 +393,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Download the verified release artifact ID
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
-          path: dist/
-          digest-mismatch: error
+      - name: Download and verify the exact immutable release artifacts
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+          ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          python scripts/release_operations.py reuse-run-artifact \
+            --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
+            --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
+            --dist-dir dist --github-output "$GITHUB_OUTPUT"
 
       - name: Reverify current tag and master after environment approval
         run: |
@@ -606,21 +417,6 @@ jobs:
             --source-sha "${{ needs.build.outputs.source_sha }}" \
             --expected-tag-object-sha "${{ needs.build.outputs.tag_object_sha }}"
 
-      - name: Reverify PyPI artifact identity and product digest
-        id: verify
-        env:
-          EXPECTED_ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
-        run: |
-          set -euo pipefail
-          python scripts/verify_release_artifacts.py \
-            --dist-dir dist \
-            --project-name archicad-mcp \
-            --tag "${{ needs.build.outputs.tag }}" \
-            --expected-version "${{ needs.build.outputs.version }}" \
-            --github-output "$GITHUB_OUTPUT"
-          actual="$(awk -F= '$1 == "artifact_set_sha256" { value=$2 } END { print value }' "$GITHUB_OUTPUT")"
-          test "$actual" = "$EXPECTED_ARTIFACT_SET"
-
       - name: Reconcile PyPI and stage only missing exact files
         id: plan
         run: |
@@ -629,10 +425,26 @@ jobs:
             --project-name archicad-mcp \
             --version "${{ needs.build.outputs.version }}" \
             --dist-dir dist \
-            --wheel "${{ steps.verify.outputs.wheel }}" \
-            --sdist "${{ steps.verify.outputs.sdist }}" \
+            --wheel "${{ needs.build.outputs.wheel }}" \
+            --sdist "${{ needs.build.outputs.sdist }}" \
             --publish-dir publish-dist \
             --github-output "$GITHUB_OUTPUT"
+
+      - name: Require latest Tapir before the first production upload
+        if: steps.plan.outputs.publish_needed == 'true'
+        shell: bash
+        env:
+          MISSING_COUNT: ${{ steps.plan.outputs.missing_count }}
+        run: |
+          case "$MISSING_COUNT" in
+            1) echo "Completing an already started exact artifact publication." ;;
+            2)
+              python -m pip install --disable-pip-version-check "uv==$UV_VERSION"
+              uv sync --frozen --no-dev --no-install-project
+              PYTHONPATH="$GITHUB_WORKSPACE/src" uv run --no-sync python scripts/generate_tapir_snapshot.py check --latest
+              ;;
+            *) echo "Unexpected publication plan." >&2; exit 1 ;;
+          esac
 
       - name: Reverify current tag and master immediately before publication
         run: |
@@ -657,8 +469,8 @@ jobs:
             --project-name archicad-mcp \
             --version "${{ needs.build.outputs.version }}" \
             --dist-dir dist \
-            --wheel "${{ steps.verify.outputs.wheel }}" \
-            --sdist "${{ steps.verify.outputs.sdist }}" \
+            --wheel "${{ needs.build.outputs.wheel }}" \
+            --sdist "${{ needs.build.outputs.sdist }}" \
             --require-complete \
             --attempts 13 \
             --retry-delay 10
@@ -671,44 +483,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
+      actions: read
       contents: write
 
     steps:
-      - name: Re-extract the validated release body
-        shell: bash
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          if os.environ.get("GITHUB_REF") != "refs/heads/master":
-              raise SystemExit("Release dispatches must use the workflow from master.")
-          with Path(os.environ["GITHUB_EVENT_PATH"]).open(encoding="utf-8") as stream:
-              event = json.load(stream)
-          inputs = event.get("inputs")
-          if not isinstance(inputs, dict) or inputs.get("mode") != "production":
-              raise SystemExit("The GitHub Release job requires a production dispatch.")
-          body = inputs.get("release_body")
-          if not isinstance(body, str):
-              raise SystemExit("The production release body is missing.")
-          try:
-              body_bytes = body.encode("utf-8", errors="strict")
-          except UnicodeEncodeError as exc:
-              raise SystemExit("The production release body is not valid UTF-8 text.") from exc
-          if not body or body.isspace() or len(body_bytes) > 60 * 1024:
-              raise SystemExit("The production release body is empty or exceeds 60 KiB.")
-          if "\r" in body or "\x7f" in body or any(
-              ord(character) < 32 and character not in {"\n", "\t"}
-              for character in body
-          ):
-              raise SystemExit("The production release body contains unsupported controls.")
-          if "<!-- archicad-mcp-release-transaction:" in body:
-              raise SystemExit("The production release body contains a reserved marker.")
-          (Path(os.environ["RUNNER_TEMP"]) / "release-body.md").write_bytes(body_bytes)
-          PY
-
       - name: Check out the exact built source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -722,27 +500,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Download the published release artifact ID
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
-          path: dist/
-          digest-mismatch: error
-
-      - name: Reverify release artifact identity and product digest
-        id: verify
+      - name: Download and verify the exact immutable release artifacts
         env:
-          EXPECTED_ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
+          GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+          ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          set -euo pipefail
-          python scripts/verify_release_artifacts.py \
-            --dist-dir dist \
-            --project-name archicad-mcp \
-            --tag "${{ needs.build.outputs.tag }}" \
-            --expected-version "${{ needs.build.outputs.version }}" \
-            --github-output "$GITHUB_OUTPUT"
-          actual="$(awk -F= '$1 == "artifact_set_sha256" { value=$2 } END { print value }' "$GITHUB_OUTPUT")"
-          test "$actual" = "$EXPECTED_ARTIFACT_SET"
+          python scripts/release_operations.py reuse-run-artifact \
+            --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
+            --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
+            --dist-dir dist --github-output "$GITHUB_OUTPUT"
 
       - name: Reverify current tag and master immediately before release mutation
         run: |
@@ -751,6 +523,13 @@ jobs:
             --tag "${{ needs.build.outputs.tag }}" \
             --source-sha "${{ needs.build.outputs.source_sha }}" \
             --expected-tag-object-sha "${{ needs.build.outputs.tag_object_sha }}"
+
+      - name: Prepare the validated release body
+        env:
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          python scripts/release_operations.py prepare-dispatch --mode production \
+            --ref "$RELEASE_TAG" --body-file "$RUNNER_TEMP/release-body.md"
 
       - name: Create or resume the exact draft-first GitHub Release
         env:
@@ -761,6 +540,6 @@ jobs:
             --tag "${{ needs.build.outputs.tag }}" \
             --source-sha "${{ needs.build.outputs.source_sha }}" \
             --dist-dir dist \
-            --wheel "${{ steps.verify.outputs.wheel }}" \
-            --sdist "${{ steps.verify.outputs.sdist }}" \
+            --wheel "${{ needs.build.outputs.wheel }}" \
+            --sdist "${{ needs.build.outputs.sdist }}" \
             --release-body-file "$RUNNER_TEMP/release-body.md"

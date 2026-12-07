@@ -23,7 +23,7 @@ import zipfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, NoReturn, cast
 
 _GITHUB_API_VERSION = "2026-03-10"
@@ -38,11 +38,12 @@ _OUTPUT_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _ASCII_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_JSON_BYTES = 16 * 1024 * 1024
 _MAX_ERROR_BYTES = 1024 * 1024
-_MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024
+_MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
+_MAX_DISTRIBUTION_BYTES = 64 * 1024 * 1024
+_WHEEL_NAME = re.compile(r"archicad_mcp-([0-9][0-9a-z.+!]*)-py3-none-any\.whl")
 _MAX_RELEASE_MARKER_BYTES = 64 * 1024
 _MAX_RELEASE_BODY_BYTES = 60 * 1024
 _RELEASE_MARKER_PREFIX = "<!-- archicad-mcp-release-transaction:"
-_RELEASE_MARKER = re.compile(r"<!-- archicad-mcp-release-transaction:v1:([0-9a-f]+) -->")
 
 
 class ReleaseOperationError(RuntimeError):
@@ -344,6 +345,96 @@ def _field(record: Mapping[str, object], name: str, expected_type: type[Any], so
     return value
 
 
+def verify_master_ci(
+    client: ApiClient,
+    *,
+    api_base: str,
+    repository: str,
+    source_sha: str,
+) -> tuple[int, int]:
+    """Require a complete successful CI push attempt for the exact release commit."""
+    _require_sha(source_sha, "release source SHA")
+    query = urllib.parse.urlencode(
+        {"event": "push", "branch": "master", "head_sha": source_sha, "per_page": 100}
+    )
+    _, payload = client.json(
+        "GET",
+        _github_api_url(api_base, repository, f"actions/workflows/ci.yml/runs?{query}"),
+        expected={200},
+        retry_safe=True,
+    )
+    root = _json_object(payload, "CI runs response")
+    runs = _json_list(root.get("workflow_runs"), "CI runs response.workflow_runs")
+    if _field(root, "total_count", int, "CI runs response") != len(runs):
+        _fail("CI runs response is incomplete")
+    successful: list[tuple[int, int]] = []
+    for item in runs:
+        run = _json_object(item, "CI run")
+        if (
+            run.get("path") != ".github/workflows/ci.yml"
+            or run.get("event") != "push"
+            or run.get("head_branch") != "master"
+            or run.get("head_sha") != source_sha
+            or _json_object(run.get("repository"), "CI run repository").get("full_name")
+            != repository
+            or _json_object(run.get("head_repository"), "CI run head repository").get("full_name")
+            != repository
+        ):
+            _fail("CI run does not match the exact repository, workflow, event, branch and SHA")
+        run_id = _field(run, "id", int, "CI run")
+        attempt = _field(run, "run_attempt", int, "CI run")
+        if run_id < 1 or attempt < 1:
+            _fail("CI run has an invalid ID or attempt")
+        if run.get("status") == "completed" and run.get("conclusion") == "success":
+            successful.append((run_id, attempt))
+    if not successful:
+        _fail(f"no successful master CI push run for {source_sha}")
+
+    required = {
+        "quality",
+        "Native state transactions (ubuntu-latest)",
+        "Native state transactions (macos-latest)",
+        "artifact-smoke",
+    }
+    run_id, attempt = max(successful)
+    _, payload = client.json(
+        "GET",
+        _github_api_url(
+            api_base,
+            repository,
+            f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+        ),
+        expected={200},
+        retry_safe=True,
+    )
+    root = _json_object(payload, "CI jobs response")
+    jobs = _json_list(root.get("jobs"), "CI jobs response.jobs")
+    if _field(root, "total_count", int, "CI jobs response") != len(jobs):
+        _fail("CI jobs response is incomplete")
+    passed: set[str] = set()
+    for item in jobs:
+        job = _json_object(item, "CI job")
+        name = _field(job, "name", str, "CI job")
+        if (
+            job.get("head_sha") != source_sha
+            or job.get("head_branch") != "master"
+            or _field(job, "run_id", int, "CI job") != run_id
+            or _field(job, "run_attempt", int, "CI job") != attempt
+        ):
+            _fail("CI job does not belong to the exact run attempt and source")
+        if name in required:
+            if (
+                name in passed
+                or job.get("status") != "completed"
+                or job.get("conclusion") != "success"
+            ):
+                _fail(f"required CI job did not succeed unambiguously: {name}")
+            passed.add(name)
+    if passed != required:
+        _fail("required CI jobs missing from this attempt: " + ", ".join(sorted(required - passed)))
+    return run_id, attempt
+
+
 def _write_outputs(path: Path, values: Mapping[str, str]) -> None:
     with path.open("a", encoding="utf-8", newline="\n") as stream:
         for key, value in values.items():
@@ -375,8 +466,13 @@ def _local_assets(
     entries = sorted(dist_dir.iterdir(), key=lambda candidate: candidate.name)
     if {entry.name for entry in entries} != {wheel_name, sdist_name}:
         _fail("distribution directory does not contain exactly the expected wheel and sdist")
-    if any(entry.is_symlink() or not entry.is_file() for entry in entries):
-        _fail("distribution directory must contain regular files only")
+    if any(
+        entry.is_symlink()
+        or not entry.is_file()
+        or not 0 < entry.stat().st_size <= _MAX_DISTRIBUTION_BYTES
+        for entry in entries
+    ):
+        _fail("distribution directory must contain bounded regular files only")
 
     wheel = dist_dir / wheel_name
     sdist = dist_dir / sdist_name
@@ -384,6 +480,32 @@ def _local_assets(
         LocalAsset(wheel.name, wheel, _sha256_file(wheel), wheel.stat().st_size, "bdist_wheel"),
         LocalAsset(sdist.name, sdist, _sha256_file(sdist), sdist.stat().st_size, "sdist"),
     )
+
+
+def distribution_pair(names: Iterable[str]) -> tuple[str, str, str]:
+    entries = tuple(names)
+    wheels = [name for name in entries if _WHEEL_NAME.fullmatch(name)]
+    if len(entries) != 2 or len(wheels) != 1:
+        _fail("expected exactly one archicad-mcp pure-Python wheel and one matching sdist")
+    wheel = wheels[0]
+    version = wheel.removeprefix("archicad_mcp-").removesuffix("-py3-none-any.whl")
+    sdist = f"archicad_mcp-{version}.tar.gz"
+    if set(entries) != {wheel, sdist}:
+        _fail("expected exactly the matching source distribution")
+    return version, wheel, sdist
+
+
+def artifact_set_sha256(digests: Mapping[str, str]) -> str:
+    digest = hashlib.sha256()
+    for name, sha256 in sorted(digests.items()):
+        digest.update(f"{name}\0{sha256}\n".encode("ascii"))
+    return digest.hexdigest()
+
+
+def identify_artifacts(dist_dir: Path) -> tuple[str, tuple[LocalAsset, LocalAsset], str]:
+    version, wheel, sdist = distribution_pair(entry.name for entry in dist_dir.iterdir())
+    assets = _local_assets(dist_dir, wheel, sdist)
+    return version, assets, artifact_set_sha256({asset.name: asset.sha256 for asset in assets})
 
 
 def _parse_rfc3339(value: str, source: str) -> datetime:
@@ -401,34 +523,26 @@ def _flat_zip_entries(payload: bytes) -> dict[str, bytes]:
     entries: dict[str, bytes] = {}
     try:
         with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-            for member in archive.infolist():
-                name = member.filename.removesuffix("/")
-                _safe_text(name, "artifact archive member")
-                parts = PurePosixPath(name).parts
+            members = archive.infolist()
+            distribution_pair(member.filename for member in members)
+            for member in members:
                 if (
-                    member.is_dir()
-                    or len(parts) != 1
-                    or parts[0] in {"", ".", ".."}
-                    or "\\" in member.filename
-                    or member.filename.startswith("/")
+                    member.orig_filename != member.filename
+                    or member.is_dir()
+                    or stat.S_IFMT(member.external_attr >> 16) not in {0, stat.S_IFREG}
+                    or not 0 < member.file_size <= _MAX_DISTRIBUTION_BYTES
+                    or member.flag_bits & 1
                 ):
-                    _fail("run artifact archive must contain flat regular files only")
-                mode_type = stat.S_IFMT(member.external_attr >> 16)
-                if mode_type not in {0, stat.S_IFREG}:
-                    _fail(f"run artifact member is not regular: {name}")
-                if name in entries:
-                    _fail(f"run artifact contains a duplicate member: {name}")
+                    _fail("run artifact archive must contain bounded regular files only")
                 with archive.open(member) as stream:
-                    entries[name] = stream.read()
-            bad_member = archive.testzip()
-            if bad_member is not None:
-                _fail(f"run artifact archive contains corrupt member: {bad_member}")
+                    contents = stream.read(member.file_size + 1)
+                if len(contents) != member.file_size:
+                    _fail("run artifact member does not match its declared size")
+                entries[member.filename] = contents
     except ReleaseOperationError:
         raise
     except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
         raise ReleaseOperationError("cannot read downloaded run artifact archive") from exc
-    if not entries:
-        _fail("downloaded run artifact is empty")
     return entries
 
 
@@ -443,8 +557,23 @@ def reuse_run_artifact(
     dist_dir: Path,
     github_output: Path,
     now: datetime | None = None,
+    expected_artifact_id: int | None = None,
+    expected_artifact_digest: str | None = None,
+    expected_set_sha256: str | None = None,
+    expected_version: str | None = None,
+    run_attempt: int = 1,
 ) -> bool:
-    """Download the sole valid run artifact when one already exists."""
+    """Download the sole valid run artifact, requiring pinned lineage when supplied."""
+    if (
+        len(
+            {
+                value is None
+                for value in (expected_artifact_id, expected_artifact_digest, expected_set_sha256)
+            }
+        )
+        != 1
+    ):
+        _fail("expected artifact ID, archive digest and set digest must be supplied together")
     if run_id < 1:
         _fail("workflow run ID must be positive")
     _safe_text(artifact_name, "run artifact name")
@@ -462,6 +591,10 @@ def reuse_run_artifact(
     if total_count != len(artifacts):
         _fail("workflow-run artifact response was truncated or internally inconsistent")
     if not artifacts:
+        if expected_artifact_id is not None or run_attempt > 1:
+            _fail(
+                "the retained immutable artifact is missing; recover the original bytes instead of rebuilding on a rerun"
+            )
         _write_outputs(
             github_output,
             {"found": "false", "artifact_id": "", "artifact_digest": ""},
@@ -488,6 +621,10 @@ def reuse_run_artifact(
     digest = _field(artifact, "digest", str, "workflow-run artifact")
     if _SHA256_DIGEST.fullmatch(digest) is None:
         _fail("workflow-run artifact is missing a valid SHA-256 digest")
+    if expected_artifact_id is not None and (
+        artifact_id != expected_artifact_id or digest != f"sha256:{expected_artifact_digest}"
+    ):
+        _fail("workflow-run artifact ID or archive digest differs from the verified lineage")
     workflow_run = _json_object(artifact.get("workflow_run"), "workflow-run artifact.workflow_run")
     if _field(workflow_run, "id", int, "workflow-run artifact.workflow_run") != run_id:
         _fail("workflow-run artifact belongs to a different run ID")
@@ -515,6 +652,14 @@ def reuse_run_artifact(
     if digest != f"sha256:{archive_digest}":
         _fail("downloaded run artifact archive does not match its GitHub SHA-256 digest")
     entries = _flat_zip_entries(response.body)
+    version, wheel, sdist = distribution_pair(entries)
+    artifact_set = artifact_set_sha256(
+        {name: hashlib.sha256(contents).hexdigest() for name, contents in entries.items()}
+    )
+    if expected_version is not None and version != expected_version:
+        _fail("retained artifact version differs from the expected version")
+    if expected_set_sha256 is not None and artifact_set != expected_set_sha256:
+        _fail("artifact set SHA-256 differs from the initially verified bytes")
     dist_dir.mkdir(parents=False)
     for name, contents in entries.items():
         (dist_dir / name).write_bytes(contents)
@@ -524,7 +669,11 @@ def reuse_run_artifact(
         {
             "found": "true",
             "artifact_id": str(artifact_id),
-            "artifact_digest": digest.removeprefix("sha256:"),
+            "artifact_digest": archive_digest,
+            "artifact_set_sha256": artifact_set,
+            "version": version,
+            "wheel": wheel,
+            "sdist": sdist,
         },
     )
     return True
@@ -670,6 +819,17 @@ def _query_index_files(
         if _SHA256.fullmatch(digest) is None or digest != local.sha256:
             _fail(f"package index file {filename!r} does not match the retained SHA-256")
     return frozenset(observed)
+
+
+def require_empty_index(client: ApiClient, *, api_base: str, version: str) -> None:
+    try:
+        _query_index_files(
+            client, api_base=api_base, project_name="archicad-mcp", version=version, expected={}
+        )
+    except ReleaseOperationError as exc:
+        raise ReleaseOperationError(
+            "cannot prove an empty package index for a new artifact; recover the original retained bytes"
+        ) from exc
 
 
 def reconcile_package_index(
@@ -834,22 +994,57 @@ def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _validate_release_body(body: str) -> bytes:
+    _safe_multiline_text(body, "release body")
+    if not body.strip():
+        _fail("release body is empty or whitespace-only")
+    body_bytes = body.encode("utf-8")
+    if len(body_bytes) > _MAX_RELEASE_BODY_BYTES:
+        _fail("release body exceeds the 60 KiB UTF-8 limit")
+    if _RELEASE_MARKER_PREFIX in body:
+        _fail("release body contains the reserved transaction marker prefix")
+    return body_bytes
+
+
+def prepare_dispatch(
+    event_path: Path,
+    workflow_ref: str,
+    *,
+    expected_mode: str,
+    expected_ref: str,
+    body_file: Path | None = None,
+) -> None:
+    if workflow_ref != "refs/heads/master":
+        _fail("release dispatch must use the master workflow")
+    event = _json_object(json.loads(event_path.read_bytes()), "release dispatch event")
+    inputs = _json_object(event.get("inputs"), "release dispatch inputs")
+    mode = _field(inputs, "mode", str, "release dispatch")
+    ref = _field(inputs, "ref", str, "release dispatch")
+    body = inputs.get("release_body", "")
+    if mode != expected_mode or ref != expected_ref or not isinstance(body, str):
+        _fail("release dispatch does not match the validated mode/ref or body is invalid")
+    if mode == "production" and _STABLE_TAG.fullmatch(ref):
+        payload = _validate_release_body(body)
+    elif mode == "testpypi" and _COMMIT_SHA.fullmatch(ref) and body == "":
+        payload = b""
+    else:
+        _fail("invalid release dispatch mode/ref/body")
+    if body_file is not None:
+        body_file.write_bytes(payload)
+
+
 def _read_release_body(path: Path) -> tuple[str, str]:
-    """Read an exact UTF-8 release body of at most 60 KiB from a regular file."""
     if path.is_symlink() or not path.is_file():
         _fail(f"release body is not a regular non-symlink file: {path}")
-    body_bytes = path.read_bytes()
+    with path.open("rb") as stream:
+        body_bytes = stream.read(_MAX_RELEASE_BODY_BYTES + 1)
     if len(body_bytes) > _MAX_RELEASE_BODY_BYTES:
         _fail("release body exceeds the 60 KiB UTF-8 limit")
     try:
         body = body_bytes.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise ReleaseOperationError("release body is not valid UTF-8") from exc
-    _safe_multiline_text(body, "release body")
-    if not body or body.isspace():
-        _fail("release body is empty or whitespace-only")
-    if _RELEASE_MARKER_PREFIX in body:
-        _fail("release body contains the reserved transaction marker prefix")
+    _validate_release_body(body)
     return body, hashlib.sha256(body_bytes).hexdigest()
 
 
@@ -868,8 +1063,6 @@ def _build_release_content(
     release_body_sha256: str,
     local_assets: tuple[LocalAsset, LocalAsset],
 ) -> ReleaseContent:
-    if _RELEASE_MARKER_PREFIX in release_body:
-        _fail("release body contains the reserved transaction marker prefix")
     title = f"archicad-mcp {tag}"
     marker_record: dict[str, object] = {
         "assets": _marker_asset_records(local_assets),
@@ -892,149 +1085,15 @@ def _build_release_content(
     return ReleaseContent(title, f"{release_body}\n\n{marker}")
 
 
-def _parse_release_content(
-    release: ReleaseRecord,
-    *,
-    tag: str,
-    source_sha: str,
-    release_body: str,
-    release_body_sha256: str,
-    local_assets: tuple[LocalAsset, LocalAsset],
-) -> ReleaseContent:
-    if release.body.count(_RELEASE_MARKER_PREFIX) != 1:
-        _fail("GitHub release body must contain exactly one transaction marker")
-    marker_match = _RELEASE_MARKER.search(release.body)
-    if marker_match is None or marker_match.end() != len(release.body):
-        _fail("GitHub release transaction marker is malformed or is not the final body segment")
-    if marker_match.start() == 0:
-        public_body = ""
-    elif release.body[marker_match.start() - 2 : marker_match.start()] == "\n\n":
-        public_body = release.body[: marker_match.start() - 2]
-    else:
-        _fail("GitHub release transaction marker lacks its exact body separator")
-
-    encoded_marker = marker_match.group(1)
-    if len(encoded_marker) % 2 or len(encoded_marker) > _MAX_RELEASE_MARKER_BYTES * 2:
-        _fail("GitHub release transaction marker has an invalid encoded length")
-    try:
-        marker_bytes = bytes.fromhex(encoded_marker)
-        marker_payload = json.loads(marker_bytes.decode("utf-8", errors="strict"))
-        canonical = json.dumps(
-            marker_payload,
-            ensure_ascii=True,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-    except (UnicodeDecodeError, ValueError, RecursionError, OverflowError) as exc:
-        raise ReleaseOperationError(
-            "GitHub release transaction marker is not canonical JSON"
-        ) from exc
-    if canonical != marker_bytes:
-        _fail("GitHub release transaction marker is not in canonical form")
-    marker = _json_object(marker_payload, "GitHub release transaction marker")
-    required_fields = {
-        "assets",
-        "curated_sha256",
-        "generated_body_sha256",
-        "generated_title_sha256",
-        "schema",
-        "source_sha",
-        "tag",
-    }
-    if set(marker) != required_fields:
-        _fail("GitHub release transaction marker fields are incomplete or unexpected")
-    if _field(marker, "schema", int, "GitHub release transaction marker") != 1:
-        _fail("GitHub release transaction marker schema is unsupported")
-    marker_tag = _field(marker, "tag", str, "GitHub release transaction marker")
-    marker_source = _field(marker, "source_sha", str, "GitHub release transaction marker")
-    marker_curated = _field(marker, "curated_sha256", str, "GitHub release transaction marker")
-    title_hash = _field(
-        marker,
-        "generated_title_sha256",
-        str,
-        "GitHub release transaction marker",
-    )
-    body_hash = _field(
-        marker,
-        "generated_body_sha256",
-        str,
-        "GitHub release transaction marker",
-    )
-    for value, label in (
-        (marker_curated, "curated-note SHA-256"),
-        (title_hash, "generated-title SHA-256"),
-        (body_hash, "generated-body SHA-256"),
-    ):
-        if _SHA256.fullmatch(value) is None:
-            _fail(f"GitHub release transaction marker has an invalid {label}")
-    if marker_tag != tag or marker_source != source_sha or marker_curated != release_body_sha256:
-        _fail("GitHub release transaction marker does not match tag, source, or release body")
-
-    raw_assets = _json_list(marker.get("assets"), "GitHub release transaction marker.assets")
-    marker_assets: list[dict[str, object]] = []
-    for index, raw_asset in enumerate(raw_assets):
-        marker_asset = _json_object(
-            raw_asset,
-            f"GitHub release transaction marker.assets[{index}]",
-        )
-        if set(marker_asset) != {"name", "sha256", "size"}:
-            _fail("GitHub release transaction marker has malformed asset fields")
-        name = _field(
-            marker_asset,
-            "name",
-            str,
-            f"GitHub release transaction marker.assets[{index}]",
-        )
-        sha256 = _field(
-            marker_asset,
-            "sha256",
-            str,
-            f"GitHub release transaction marker.assets[{index}]",
-        )
-        size = _field(
-            marker_asset,
-            "size",
-            int,
-            f"GitHub release transaction marker.assets[{index}]",
-        )
-        if _SHA256.fullmatch(sha256) is None or size < 0:
-            _fail("GitHub release transaction marker has an invalid asset digest or size")
-        marker_assets.append({"name": name, "sha256": sha256, "size": size})
-    if marker_assets != _marker_asset_records(local_assets):
-        _fail("GitHub release transaction marker does not match the retained release assets")
-    expected_title = f"archicad-mcp {tag}"
-    if release.name != expected_title or title_hash != _sha256_text(expected_title):
-        _fail("GitHub release title does not match the deterministic title")
-    if body_hash != _sha256_text(""):
-        _fail("GitHub release generated-body marker must hash the empty segment")
-    if public_body != release_body:
-        _fail("GitHub release public body does not match the supplied release body")
-    return ReleaseContent(release.name, release.body)
-
-
 def _validate_release_identity(
-    release: ReleaseRecord,
-    *,
-    tag: str,
-    source_sha: str,
-    release_body: str,
-    release_body_sha256: str,
-    local_assets: tuple[LocalAsset, LocalAsset],
-) -> ReleaseContent:
-    if release.tag_name != tag:
-        _fail("GitHub release tag does not match the requested tag")
-    if release.target_commitish != source_sha:
-        _fail("GitHub release target does not match the exact source SHA")
-    if release.prerelease:
-        _fail("stable GitHub release is unexpectedly marked as a prerelease")
-    return _parse_release_content(
-        release,
-        tag=tag,
-        source_sha=source_sha,
-        release_body=release_body,
-        release_body_sha256=release_body_sha256,
-        local_assets=local_assets,
-    )
+    release: ReleaseRecord, *, tag: str, source_sha: str, content: ReleaseContent
+) -> None:
+    if release.tag_name != tag or release.target_commitish != source_sha or release.prerelease:
+        _fail("GitHub release does not match the stable tag and exact source")
+    if release.name != content.name or release.body != content.body:
+        _fail(
+            "GitHub release body, title or transaction marker differs from the exact expected content"
+        )
 
 
 def _validate_release_assets(
@@ -1086,22 +1145,18 @@ def _observe_release(
     attempts: int,
     retry_delay: float,
     sleeper: Callable[[float], None],
+    require_published: bool = False,
 ) -> ReleaseRecord | None:
     for attempt in range(attempts):
-        release = _matching_release(
-            client,
-            api_base=api_base,
-            repository=repository,
-            tag=tag,
-        )
-        if release is not None:
+        release = _matching_release(client, api_base=api_base, repository=repository, tag=tag)
+        if release is not None and (not require_published or not release.draft):
             return release
         if attempt + 1 < attempts:
             sleeper(retry_delay)
     return None
 
 
-def _observe_asset_names(
+def _observe_asset(
     client: ApiClient,
     *,
     api_base: str,
@@ -1109,56 +1164,23 @@ def _observe_asset_names(
     release_id: int,
     expected: Mapping[str, LocalAsset],
     required_name: str,
+    uploaded: bool,
     attempts: int,
     retry_delay: float,
     sleeper: Callable[[float], None],
 ) -> bool:
     for attempt in range(attempts):
-        assets = _release_assets(
-            client,
-            api_base=api_base,
-            repository=repository,
-            release_id=release_id,
-        )
         inventory = _validate_release_assets(
-            assets,
+            _release_assets(
+                client, api_base=api_base, repository=repository, release_id=release_id
+            ),
             expected,
             require_complete=False,
             allow_starter=True,
         )
-        if required_name in inventory.uploaded:
+        if uploaded and required_name in inventory.uploaded:
             return True
-        if attempt + 1 < attempts:
-            sleeper(retry_delay)
-    return False
-
-
-def _observe_asset_absence(
-    client: ApiClient,
-    *,
-    api_base: str,
-    repository: str,
-    release_id: int,
-    expected: Mapping[str, LocalAsset],
-    required_name: str,
-    attempts: int,
-    retry_delay: float,
-    sleeper: Callable[[float], None],
-) -> bool:
-    for attempt in range(attempts):
-        assets = _release_assets(
-            client,
-            api_base=api_base,
-            repository=repository,
-            release_id=release_id,
-        )
-        inventory = _validate_release_assets(
-            assets,
-            expected,
-            require_complete=False,
-            allow_starter=True,
-        )
-        if required_name not in inventory.names:
+        if not uploaded and required_name not in inventory.names:
             return True
         if attempt + 1 < attempts:
             sleeper(retry_delay)
@@ -1192,13 +1214,14 @@ def _delete_starter_asset(
         )
     except AmbiguousMutationError as exc:
         ambiguous = exc
-    absent = _observe_asset_absence(
+    absent = _observe_asset(
         client,
         api_base=api_base,
         repository=repository,
         release_id=release_id,
         expected=expected,
         required_name=starter.name,
+        uploaded=False,
         attempts=attempts,
         retry_delay=retry_delay,
         sleeper=sleeper,
@@ -1237,6 +1260,13 @@ def transact_github_release(
     local_assets = _local_assets(dist_dir, wheel_name, sdist_name)
     expected = {asset.name: asset for asset in local_assets}
     release_body, release_body_sha256 = _read_release_body(release_body_file)
+    content = _build_release_content(
+        tag=tag,
+        source_sha=source_sha,
+        release_body=release_body,
+        release_body_sha256=release_body_sha256,
+        local_assets=local_assets,
+    )
 
     release = _matching_release(
         client,
@@ -1245,14 +1275,8 @@ def transact_github_release(
         tag=tag,
     )
     if release is None:
-        content = _build_release_content(
-            tag=tag,
-            source_sha=source_sha,
-            release_body=release_body,
-            release_body_sha256=release_body_sha256,
-            local_assets=local_assets,
-        )
         create_url = _github_api_url(api_base, repository, "releases")
+        error: ReleaseOperationError | None = None
         try:
             client.json(
                 "POST",
@@ -1270,40 +1294,22 @@ def transact_github_release(
                 retry_safe=False,
             )
         except (AmbiguousMutationError, HttpStatusError) as exc:
-            release = _observe_release(
-                client,
-                api_base=api_base,
-                repository=repository,
-                tag=tag,
-                attempts=observe_attempts,
-                retry_delay=observe_delay,
-                sleeper=sleeper,
-            )
-            if release is None:
-                raise AmbiguousMutationError(
-                    "GitHub release creation was not observable; rerun to reconcile before retrying"
-                ) from exc
-        else:
-            release = _observe_release(
-                client,
-                api_base=api_base,
-                repository=repository,
-                tag=tag,
-                attempts=observe_attempts,
-                retry_delay=observe_delay,
-                sleeper=sleeper,
-            )
-            if release is None:
-                _fail("created GitHub draft release was not observable")
+            error = exc
+        release = _observe_release(
+            client,
+            api_base=api_base,
+            repository=repository,
+            tag=tag,
+            attempts=observe_attempts,
+            retry_delay=observe_delay,
+            sleeper=sleeper,
+        )
+        if release is None:
+            raise AmbiguousMutationError(
+                "GitHub release creation was not observable; rerun to reconcile before retrying"
+            ) from error
 
-    _validate_release_identity(
-        release,
-        tag=tag,
-        source_sha=source_sha,
-        release_body=release_body,
-        release_body_sha256=release_body_sha256,
-        local_assets=local_assets,
-    )
+    _validate_release_identity(release, tag=tag, source_sha=source_sha, content=content)
     observed_assets = _release_assets(
         client,
         api_base=api_base,
@@ -1358,6 +1364,7 @@ def transact_github_release(
         content_type = (
             "application/zip" if asset.package_type == "bdist_wheel" else "application/gzip"
         )
+        error = None
         try:
             client.request(
                 "POST",
@@ -1368,35 +1375,22 @@ def transact_github_release(
                 retry_safe=False,
             )
         except (AmbiguousMutationError, HttpStatusError) as exc:
-            observed = _observe_asset_names(
-                client,
-                api_base=api_base,
-                repository=repository,
-                release_id=release.release_id,
-                expected=expected,
-                required_name=asset.name,
-                attempts=observe_attempts,
-                retry_delay=observe_delay,
-                sleeper=sleeper,
-            )
-            if not observed:
-                raise AmbiguousMutationError(
-                    f"GitHub asset upload for {asset.name!r} was not observable; rerun to reconcile"
-                ) from exc
-        else:
-            observed = _observe_asset_names(
-                client,
-                api_base=api_base,
-                repository=repository,
-                release_id=release.release_id,
-                expected=expected,
-                required_name=asset.name,
-                attempts=observe_attempts,
-                retry_delay=observe_delay,
-                sleeper=sleeper,
-            )
-            if not observed:
-                _fail(f"uploaded GitHub release asset was not observable: {asset.name}")
+            error = exc
+        if not _observe_asset(
+            client,
+            api_base=api_base,
+            repository=repository,
+            release_id=release.release_id,
+            expected=expected,
+            required_name=asset.name,
+            uploaded=True,
+            attempts=observe_attempts,
+            retry_delay=observe_delay,
+            sleeper=sleeper,
+        ):
+            raise AmbiguousMutationError(
+                f"GitHub asset upload for {asset.name!r} was not observable; rerun to reconcile"
+            ) from error
 
     complete_assets = _release_assets(
         client,
@@ -1411,16 +1405,23 @@ def transact_github_release(
         allow_starter=False,
     )
 
-    publish_url = _github_api_url(api_base, repository, f"releases/{release.release_id}")
-    try:
-        client.json(
-            "PATCH",
-            publish_url,
-            expected={200},
-            json_body={"draft": False},
-            retry_safe=False,
-        )
-    except (AmbiguousMutationError, HttpStatusError) as exc:
+    current = _matching_release(client, api_base=api_base, repository=repository, tag=tag)
+    if current is None or current.release_id != release.release_id:
+        _fail("the exact GitHub release disappeared or changed identity before publication")
+    _validate_release_identity(current, tag=tag, source_sha=source_sha, content=content)
+    if current.draft:
+        publish_url = _github_api_url(api_base, repository, f"releases/{release.release_id}")
+        error = None
+        try:
+            client.json(
+                "PATCH",
+                publish_url,
+                expected={200},
+                json_body={"draft": False},
+                retry_safe=False,
+            )
+        except (AmbiguousMutationError, HttpStatusError) as exc:
+            error = exc
         published = _observe_release(
             client,
             api_base=api_base,
@@ -1429,32 +1430,18 @@ def transact_github_release(
             attempts=observe_attempts,
             retry_delay=observe_delay,
             sleeper=sleeper,
+            require_published=True,
         )
-        if published is None or published.draft:
+        if published is None:
             raise AmbiguousMutationError(
                 "GitHub release publication was not observable; rerun to reconcile"
-            ) from exc
+            ) from error
     else:
-        published = _observe_release(
-            client,
-            api_base=api_base,
-            repository=repository,
-            tag=tag,
-            attempts=observe_attempts,
-            retry_delay=observe_delay,
-            sleeper=sleeper,
-        )
-        if published is None or published.draft:
-            _fail("published GitHub release was not observable")
+        published = current
+    if published.release_id != release.release_id:
+        _fail("GitHub release changed identity during publication")
 
-    _validate_release_identity(
-        published,
-        tag=tag,
-        source_sha=source_sha,
-        release_body=release_body,
-        release_body_sha256=release_body_sha256,
-        local_assets=local_assets,
-    )
+    _validate_release_identity(published, tag=tag, source_sha=source_sha, content=content)
     final_assets = _release_assets(
         client,
         api_base=api_base,
@@ -1491,6 +1478,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    dispatch = subparsers.add_parser("prepare-dispatch")
+    dispatch.add_argument("--mode", required=True, choices=("production", "testpypi"))
+    dispatch.add_argument("--ref", required=True)
+    dispatch.add_argument("--body-file", type=Path)
+
     source = subparsers.add_parser("verify-source")
     source.add_argument("--repository-dir", type=Path, default=Path.cwd())
     source.add_argument("--tag", required=True)
@@ -1500,6 +1492,10 @@ def _build_parser() -> argparse.ArgumentParser:
     source.add_argument("--base-branch", default="master")
     source.add_argument("--github-output", type=Path)
 
+    ci = subparsers.add_parser("verify-ci")
+    ci.add_argument("--repository", required=True)
+    ci.add_argument("--source-sha", required=True)
+
     artifact = subparsers.add_parser("reuse-run-artifact")
     artifact.add_argument("--repository", required=True)
     artifact.add_argument("--run-id", required=True, type=int)
@@ -1507,6 +1503,15 @@ def _build_parser() -> argparse.ArgumentParser:
     artifact.add_argument("--expected-workflow-head-sha", required=True)
     artifact.add_argument("--dist-dir", required=True, type=Path)
     artifact.add_argument("--github-output", required=True, type=Path)
+    artifact.add_argument("--expected-artifact-id", type=int)
+    artifact.add_argument("--expected-artifact-digest")
+    artifact.add_argument("--expected-set-sha256")
+    artifact.add_argument("--expected-version")
+    artifact.add_argument("--run-attempt", type=int, default=1)
+
+    empty_index = subparsers.add_parser("require-empty-index")
+    empty_index.add_argument("--repository", choices=("pypi", "testpypi"), required=True)
+    empty_index.add_argument("--version", required=True)
 
     package_index = subparsers.add_parser("reconcile-index")
     package_index.add_argument("--repository", choices=("pypi", "testpypi"), required=True)
@@ -1541,7 +1546,15 @@ def main(argv: list[str] | None = None) -> int:
     """Dispatch one release operation."""
     args = _build_parser().parse_args(argv)
     try:
-        if args.command == "verify-source":
+        if args.command == "prepare-dispatch":
+            prepare_dispatch(
+                Path(os.environ["GITHUB_EVENT_PATH"]),
+                os.environ["GITHUB_REF"],
+                expected_mode=args.mode,
+                expected_ref=args.ref,
+                body_file=args.body_file,
+            )
+        elif args.command == "verify-source":
             remote_source = verify_remote_source(
                 args.repository_dir,
                 tag=args.tag,
@@ -1564,6 +1577,17 @@ def main(argv: list[str] | None = None) -> int:
                 f"verified remote tag {args.tag} at {remote_source.tag_object_sha} "
                 f"peeling to {remote_source.source_sha} on origin/master\n"
             )
+        elif args.command == "verify-ci":
+            token = _required_token() if os.environ.get("GITHUB_TOKEN") else None
+            run_id, attempt = verify_master_ci(
+                ApiClient(token=token),
+                api_base="https://api.github.com",
+                repository=args.repository,
+                source_sha=args.source_sha,
+            )
+            sys.stdout.write(
+                f"verified master CI push run {run_id}, attempt {attempt}, for {args.source_sha}\n"
+            )
         elif args.command == "reuse-run-artifact":
             reused = reuse_run_artifact(
                 ApiClient(token=_required_token()),
@@ -1574,10 +1598,22 @@ def main(argv: list[str] | None = None) -> int:
                 expected_workflow_head_sha=args.expected_workflow_head_sha,
                 dist_dir=args.dist_dir,
                 github_output=args.github_output,
+                expected_artifact_id=args.expected_artifact_id,
+                expected_artifact_digest=args.expected_artifact_digest,
+                expected_set_sha256=args.expected_set_sha256,
+                expected_version=args.expected_version,
+                run_attempt=args.run_attempt,
             )
             sys.stdout.write(
                 "reused retained run artifact\n" if reused else "no run artifact exists\n"
             )
+        elif args.command == "require-empty-index":
+            require_empty_index(
+                ApiClient(github_api=False),
+                api_base=_index_base(args.repository),
+                version=args.version,
+            )
+            sys.stdout.write("no published files; a new release artifact may be retained\n")
         elif args.command == "reconcile-index":
             missing = reconcile_package_index(
                 ApiClient(github_api=False),

@@ -1,157 +1,149 @@
 #!/usr/bin/env python3
-"""Regenerate the packaged Tapir snapshot from authoritative upstream inputs.
-
-This is a release-only maintainer tool, not an end-user sync CLI. It reads the
-Tapir add-on's own generated documentation JavaScript for exactly one release
-and rewrites ``src/archicad_mcp/schemas/tapir.json`` deterministically:
-
-    uv run python scripts/generate_tapir_snapshot.py \
-        command_definitions.js common_schema_definitions.js \
-        --output src/archicad_mcp/schemas/tapir.json
-
-The tool performs no Git, submodule, network, or package operations. Inputs
-must be the exact files published for the release recorded below; any other
-bytes are refused by SHA-256 before parsing. All parsing, adversarial
-validation, normalization, and registry-backed serialization come from the
-shared package transform in ``archicad_mcp.schemas.tapir_source``; JavaScript
-is never executed. The emitted document embeds its own provenance under
-``_metadata``, which the server validates at startup.
-"""
+"""Update or independently verify the tracked Tapir schema snapshot."""
 
 from __future__ import annotations
 
 import argparse
-import json
+import asyncio
+import stat
 import sys
+import time
 from pathlib import Path
-from typing import Any
 
+import aiohttp
+
+from archicad_mcp.schemas.atomic_file import replace_bytes
+from archicad_mcp.schemas.github_release import (
+    ATTEMPT_TIMEOUT_SECONDS,
+    FetchFn,
+    GitHubReleaseError,
+    acquire_latest_stable_release,
+    aiohttp_fetch,
+    fetch_release_inputs,
+)
+from archicad_mcp.schemas.registry import SchemaRegistryError
+from archicad_mcp.schemas.semver import compare_semver
 from archicad_mcp.schemas.tapir_source import (
-    GENERATOR_SCRIPT_IDENTITY,
-    PACKAGED_INPUT_SHA256,
-    PACKAGED_PACKAGE_PATH,
-    PACKAGED_PROVIDER_VERSION,
-    PACKAGED_UPSTREAM_COMMIT,
-    PINNED_LICENSE_NAME,
-    TAPIR_UPSTREAM_REPOSITORY,
+    TapirSnapshotIdentity,
+    TapirSnapshotMetadataError,
     TapirSourceError,
-    serialize_tapir_snapshot,
-    sha256_hex,
-    snapshot_metadata,
-    transform_inputs,
+    ValidatedSnapshot,
+    build_snapshot,
+    load_packaged_snapshot,
 )
 
-PROVIDER_VERSION = PACKAGED_PROVIDER_VERSION
-PACKAGE_PATH = PACKAGED_PACKAGE_PATH
-UPSTREAM_REPOSITORY = TAPIR_UPSTREAM_REPOSITORY
-UPSTREAM_TAG = PACKAGED_PROVIDER_VERSION
-UPSTREAM_COMMIT = PACKAGED_UPSTREAM_COMMIT
-LICENSE = PINNED_LICENSE_NAME
-
-EXPECTED_INPUTS = dict(PACKAGED_INPUT_SHA256)
+SNAPSHOT_PATH = Path(__file__).resolve().parents[1] / "src/archicad_mcp/schemas/tapir.json"
 
 
-class InputRefused(ValueError):
-    """An input or derived document violated the deterministic contract."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
-
-
-def _sha256(data: bytes) -> str:
-    return sha256_hex(data)
-
-
-def _verify_input(path: Path, expected_name: str) -> bytes:
-    data = path.read_bytes()
-    digest = _sha256(data)
-    if EXPECTED_INPUTS[expected_name] != digest:
-        raise InputRefused(
-            f"input-sha256-mismatch:{expected_name}:expected="
-            f"{EXPECTED_INPUTS[expected_name]}:actual={digest}"
+async def _generate(
+    fetch: FetchFn, pinned: TapirSnapshotIdentity, *, latest: bool
+) -> ValidatedSnapshot:
+    if latest:
+        acquisition = await acquire_latest_stable_release(fetch, stored_etag=None)
+        if acquisition is None:
+            raise GitHubReleaseError("missing-latest-release")
+        return build_snapshot(
+            acquisition.command_definitions,
+            acquisition.common_schema_definitions,
+            acquisition.license_bytes,
+            version=acquisition.version,
+            commit=acquisition.commit,
+            observed_assets=None,
         )
-    return data
 
-
-def metadata() -> dict[str, Any]:
-    """Return the authoritative provenance record embedded in the snapshot."""
-
-    return snapshot_metadata(
-        provider_version=PROVIDER_VERSION,
-        package_path=PACKAGE_PATH,
-        upstream_repository=UPSTREAM_REPOSITORY,
-        upstream_tag=UPSTREAM_TAG,
-        upstream_commit=UPSTREAM_COMMIT,
-        license_name=LICENSE,
-        input_hashes=dict(EXPECTED_INPUTS),
-        generator=GENERATOR_SCRIPT_IDENTITY,
+    inputs = await fetch_release_inputs(fetch, pinned.upstream_commit)
+    return build_snapshot(
+        *inputs,
+        version=pinned.version,
+        commit=pinned.upstream_commit,
+        observed_assets=None,
+        expected_input_hashes=pinned.input_hashes,
     )
 
 
-def build_document(command_definitions_js: bytes, common_schemas_js: bytes) -> dict[str, Any]:
-    """Build the deterministic snapshot document from exact upstream bytes.
-
-    The maintainer tool uses exactly the same full-consuming strict transform
-    as the runtime updater (``transform_inputs``): exact ``var gCommands =`` /
-    ``var gSchemaDefinitions =`` envelopes, strict JSON, declared input-hash
-    pins, shapes, versions, reference closure, and the GetAddOnVersion
-    contract. No looser extraction path exists.
-    """
-
-    try:
-        return transform_inputs(command_definitions_js, common_schemas_js, metadata=metadata())
-    except TapirSourceError as exc:
-        raise InputRefused(exc.code) from None
+def _changed(base: ValidatedSnapshot, candidate: ValidatedSnapshot) -> bool:
+    comparison = compare_semver(candidate.identity.version, base.identity.version)
+    if comparison < 0:
+        raise TapirSourceError("upstream-rollback")
+    if comparison == 0:
+        if candidate.payload != base.payload:
+            raise TapirSourceError("upstream-equivocation")
+        return False
+    return True
 
 
-def serialize_document(document: dict[str, Any]) -> str:
-    """Validate the exact emitted bytes through the product loaders before writing."""
-
-    try:
-        return serialize_tapir_snapshot(document).decode("utf-8")
-    except (TapirSourceError, ValueError) as exc:
-        code = getattr(exc, "code", f"validation-failed:{exc}")
-        raise InputRefused(code) from None
+def _check_budget(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise TimeoutError
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command_definitions", type=Path)
-    parser.add_argument("common_schemas", type=Path)
-    parser.add_argument("--output", type=Path, required=True)
-    return parser
+async def _maintain(*, update: bool, latest: bool, base_path: Path | None) -> str:
+    deadline = time.monotonic() + ATTEMPT_TIMEOUT_SECONDS
+    current = load_packaged_snapshot(SNAPSHOT_PATH.read_bytes())
+    base = load_packaged_snapshot(base_path.read_bytes()) if base_path is not None else None
+    _check_budget(deadline)
+    async with asyncio.timeout(deadline - time.monotonic()):
+        async with aiohttp.ClientSession() as session:
+            candidate = await _generate(
+                aiohttp_fetch(session, stored_etag=None), current.identity, latest=latest
+            )
+    _check_budget(deadline)
+
+    if update:
+        if _changed(current, candidate):
+            mode = stat.S_IMODE(SNAPSHOT_PATH.stat().st_mode)
+            if SNAPSHOT_PATH.read_bytes() != current.payload:
+                raise TapirSourceError("snapshot-concurrent-change")
+            _check_budget(deadline)
+            replace_bytes(SNAPSHOT_PATH, candidate.payload, mode=mode)
+            outcome = "updated"
+        else:
+            outcome = "current"
+    elif latest:
+        if _changed(current, candidate):
+            raise TapirSourceError("snapshot-stale")
+        if base is not None:
+            _changed(base, current)
+        outcome = "current"
+    else:
+        if current.payload != candidate.payload:
+            raise TapirSourceError("snapshot-reproduction-mismatch")
+        outcome = "reproduced"
+
+    identity = candidate.identity
+    return f"{outcome}: Tapir {identity.version} at {identity.upstream_commit}"
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("update", help="Atomically install the highest stable release if newer")
+    check = commands.add_parser("check", help="Reproduce the tracked snapshot without writing")
+    check.add_argument("--latest", action="store_true", help="Require the highest stable release")
+    check.add_argument("--base", type=Path, help="Require monotonic change from this snapshot")
+    args = parser.parse_args(argv)
+    update = args.command == "update"
+    latest = update or args.latest
+    base = None if update else args.base
+    if base is not None and not latest:
+        parser.error("--base requires --latest")
     try:
-        document = build_document(
-            _verify_input(args.command_definitions, "command_definitions.js"),
-            _verify_input(args.common_schemas, "common_schema_definitions.js"),
-        )
-        text = serialize_document(document)
-    except (InputRefused, OSError) as exc:
-        code = getattr(exc, "code", f"input-unreadable:{exc}")
-        sys.stderr.write(f"generation refused: {code}\n")
+        message = asyncio.run(_maintain(update=update, latest=latest, base_path=base))
+    except (
+        GitHubReleaseError,
+        TapirSourceError,
+        TapirSnapshotMetadataError,
+        SchemaRegistryError,
+    ) as exc:
+        sys.stderr.write(f"generation refused: {exc.code}\n")
         return 2
-    output: Path = args.output
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(text, encoding="utf-8", newline="\n")
-    payload = output.read_bytes()
-    sys.stdout.write(
-        json.dumps(
-            {
-                "output": str(output),
-                "bytes": len(payload),
-                "sha256": _sha256(payload),
-                "commands": len(document["commands"]),
-                "common_schemas": len(document["common_schemas"]),
-            },
-            sort_keys=True,
-        )
-        + "\n"
-    )
+    except TimeoutError:
+        sys.stderr.write("generation refused: attempt-timeout\n")
+        return 2
+    except OSError:
+        sys.stderr.write("generation refused: snapshot-io\n")
+        return 2
+    sys.stdout.write(message + "\n")
     return 0
 
 

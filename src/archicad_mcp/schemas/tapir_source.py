@@ -5,7 +5,7 @@ JavaScript into the canonical Tapir snapshot document. The release-maintainer
 generator (``scripts/generate_tapir_snapshot.py``) and the direct GitHub
 updater both import this module and share one exact full-consuming transform;
 JavaScript is never executed. Every snapshot reader enforces canonical bytes,
-exact document shape, distribution-specific provenance pins, and registry
+exact document shape, distribution-specific provenance policy, and registry
 consistency before any identity is derived.
 """
 
@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Final, NoReturn, cast
 
+from archicad_mcp.schemas.github_release import UPSTREAM_REPOSITORY_URL, ObservedAssets
 from archicad_mcp.schemas.json_numbers import (
     MAX_JSON_NUMBER_LENGTH,
     JsonNumberError,
@@ -53,9 +54,6 @@ REQUIRED_COMMAND_NAME: Final[str] = "GetAddOnVersion"
 
 _GIT_COMMIT_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_RELATIVE_PATH_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$"
-)
 _COMMAND_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_]+$")
 _CONTROL_CHARACTER_LIMIT: Final[int] = 0x20
 
@@ -101,16 +99,6 @@ PINNED_LICENSE_SHA256: Final[str] = (
 )
 
 PACKAGED_PACKAGE_PATH: Final[str] = "archicad_mcp/schemas/tapir.json"
-PACKAGED_PROVIDER_VERSION: Final[str] = "1.5.8"
-PACKAGED_UPSTREAM_COMMIT: Final[str] = "ce033d6bdcc90b538b3c5f7ab62f676099b96823"
-PACKAGED_INPUT_SHA256: Final[dict[str, str]] = {
-    "command_definitions.js": ("b88152c8276a0a913d8a8e9a33671348de13953dc2654e0e0e855ebac6e096e8"),
-    "common_schema_definitions.js": (
-        "2f003f9cbcb2fa5b177d74091f9578e16890498e4cbea28971d37801e876e2a0"
-    ),
-}
-
-TAPIR_UPSTREAM_REPOSITORY: Final[str] = "https://github.com/ENZYME-APD/tapir-archicad-automation"
 CACHE_PACKAGE_PATH: Final[str] = "schema-cache/tapir.json"
 
 
@@ -123,7 +111,7 @@ class TapirSourceError(ValueError):
 
 
 class TapirSnapshotMetadataError(ValueError):
-    """The Tapir snapshot document or metadata record is malformed or unpinned."""
+    """The Tapir snapshot document or metadata record is malformed or outside the provenance policy."""
 
     def __init__(self, code: str) -> None:
         self.code = code
@@ -317,9 +305,9 @@ def validate_tapir_metadata(metadata_value: object) -> dict[str, Any]:
 
     Packaged documents carry the exact packaged key set; cache documents add
     ``distribution`` with the exact user-cache marker plus a validated
-    observed-assets record. Cache provenance is pinned to the fixed upstream
-    repository and cache layout under the MIT policy with the runtime
-    generator identity and a tag equal to the provider version.
+    observed-assets record. Both distributions enforce the official upstream,
+    MIT policy, their exact paths and generator identities, and matching
+    stable provider version and release tag.
     """
 
     if type(metadata_value) is not dict:
@@ -343,14 +331,12 @@ def validate_tapir_metadata(metadata_value: object) -> dict[str, Any]:
     if not is_stable_release_version(provider_version):
         raise TapirSnapshotMetadataError("invalid_tapir_provider_version")
     package_path = _metadata_text(metadata, "package_path")
-    if not package_path.endswith(".json") or _SAFE_RELATIVE_PATH_RE.fullmatch(package_path) is None:
-        raise TapirSnapshotMetadataError("invalid_tapir_package_path")
     repository = _metadata_text(metadata, "upstream_repository")
-    if not repository.startswith("https://") or len(repository) <= len("https://"):
-        raise TapirSnapshotMetadataError("invalid_tapir_upstream_repository")
     tag = _metadata_text(metadata, "upstream_tag")
-    if not is_stable_release_version(tag):
-        raise TapirSnapshotMetadataError("invalid_tapir_upstream_tag")
+    if repository != UPSTREAM_REPOSITORY_URL:
+        _metadata_refuse("invalid_tapir_upstream_repository")
+    if tag != provider_version:
+        _metadata_refuse("invalid_tapir_upstream_tag")
     commit = _metadata_text(metadata, "upstream_commit")
     if _GIT_COMMIT_RE.fullmatch(commit) is None:
         raise TapirSnapshotMetadataError("invalid_tapir_upstream_commit")
@@ -364,43 +350,20 @@ def validate_tapir_metadata(metadata_value: object) -> dict[str, Any]:
         digest = inputs[name]
         if type(digest) is not str or _SHA256_RE.fullmatch(digest) is None:
             raise TapirSnapshotMetadataError("invalid_tapir_input_sha256")
+    if license_name != PINNED_LICENSE_NAME:
+        _metadata_refuse("invalid_tapir_license")
     if distribution == CACHE_DISTRIBUTION:
-        # Cached snapshots carry fixed direct-update provenance: the pinned
-        # upstream repository and user-cache layout, the MIT license policy,
-        # exactly the runtime generator identity, and a tag equal to the
-        # provider version. Observed assets are validated exactly.
-        if repository != TAPIR_UPSTREAM_REPOSITORY:
-            raise TapirSnapshotMetadataError("invalid_tapir_upstream_repository")
         if package_path != CACHE_PACKAGE_PATH:
-            raise TapirSnapshotMetadataError("invalid_tapir_package_path")
-        if license_name != PINNED_LICENSE_NAME:
-            raise TapirSnapshotMetadataError("invalid_tapir_license")
+            _metadata_refuse("invalid_tapir_package_path")
         if generator != GENERATOR_IDENTITY:
-            raise TapirSnapshotMetadataError("invalid_tapir_generator")
-        if tag != provider_version:
-            raise TapirSnapshotMetadataError("invalid_tapir_upstream_tag")
+            _metadata_refuse("invalid_tapir_generator")
         validate_observed_assets(metadata["observed_assets"])
     else:
-        del license_name, generator
+        if package_path != PACKAGED_PACKAGE_PATH:
+            _metadata_refuse("invalid_tapir_package_path")
+        if generator != GENERATOR_SCRIPT_IDENTITY:
+            _metadata_refuse("invalid_tapir_generator")
     return metadata
-
-
-def require_packaged_provenance(metadata: dict[str, Any]) -> None:
-    """Pin packaged metadata to the tracked 1.5.8 release-generator identity."""
-
-    require_distribution(metadata, PACKAGED_DISTRIBUTION)
-    expected = snapshot_metadata(
-        provider_version=PACKAGED_PROVIDER_VERSION,
-        package_path=PACKAGED_PACKAGE_PATH,
-        upstream_repository=TAPIR_UPSTREAM_REPOSITORY,
-        upstream_tag=PACKAGED_PROVIDER_VERSION,
-        upstream_commit=PACKAGED_UPSTREAM_COMMIT,
-        license_name=PINNED_LICENSE_NAME,
-        input_hashes=dict(PACKAGED_INPUT_SHA256),
-        generator=GENERATOR_SCRIPT_IDENTITY,
-    )
-    if metadata != expected:
-        _metadata_refuse("unpinned_packaged_provenance")
 
 
 def require_distribution(metadata: dict[str, Any], distribution: str) -> None:
@@ -555,7 +518,7 @@ def _validate_document_root(payload: bytes) -> tuple[dict[str, Any], dict[str, A
     Requires the exact top-level key set, byte-identical canonical
     serialization (rejecting noncanonical numbers or formatting), typed
     containers, ElementType projection consistency, validated metadata with
-    its distribution-specific provenance pins. Registry closure is applied by
+    its distribution-specific provenance policy. Registry closure is applied by
     the calling reader through :func:`load_provider_snapshot`.
     """
 
@@ -625,32 +588,32 @@ def validate_snapshot_document(payload: bytes) -> tuple[dict[str, Any], dict[str
     return _validate_document_root(payload)
 
 
-def load_tapir_identity(source_bytes: bytes) -> tuple[str, tuple[str, ...], TapirSnapshotIdentity]:
-    """Validate exact snapshot bytes; return version, provenance, and identity."""
+@dataclass(frozen=True, slots=True)
+class ValidatedSnapshot:
+    payload: bytes
+    identity: TapirSnapshotIdentity
+    snapshot: ProviderSnapshot
 
-    _root, metadata = _validate_document_root(source_bytes)
-    return (
-        str(metadata["provider_version"]),
-        tapir_provenance(metadata),
-        identity_from_metadata(metadata, source_bytes),
+
+def _load_registry(payload: bytes, metadata: dict[str, Any]) -> ProviderSnapshot:
+    return load_provider_snapshot(
+        payload,
+        provider=PROVIDER_IDENTITY,
+        provider_version=str(metadata["provider_version"]),
+        distribution=(
+            f"{metadata.get('distribution', PACKAGED_DISTRIBUTION)} {metadata['package_path']}"
+        ),
+        provenance=tapir_provenance(metadata),
     )
 
 
-def load_packaged_identity(
-    source_bytes: bytes,
-) -> tuple[str, tuple[str, ...], TapirSnapshotIdentity]:
-    """Validate exact packaged snapshot bytes; derive pinned registry identity.
+def load_packaged_snapshot(payload: bytes) -> ValidatedSnapshot:
+    """Validate the canonical packaged bytes and their complete registry offline."""
 
-    The packaged reader additionally pins the metadata to the tracked
-    1.5.8 release-generator provenance; drift fails closed.
-    """
-
-    _root, metadata = _validate_document_root(source_bytes)
-    require_packaged_provenance(metadata)
-    return (
-        str(metadata["provider_version"]),
-        tapir_provenance(metadata),
-        identity_from_metadata(metadata, source_bytes),
+    _, metadata = _validate_document_root(payload)
+    require_distribution(metadata, PACKAGED_DISTRIBUTION)
+    return ValidatedSnapshot(
+        payload, identity_from_metadata(metadata, payload), _load_registry(payload, metadata)
     )
 
 
@@ -997,20 +960,53 @@ def serialize_validated_tapir_snapshot(
     except TapirSnapshotMetadataError as exc:
         code = exc.code
         _refuse(f"validation-failed:{code}")
-    provider_version = str(metadata["provider_version"])
     try:
-        snapshot = load_provider_snapshot(
-            payload,
-            provider=PROVIDER_IDENTITY,
-            provider_version=provider_version,
-            distribution=(
-                f"{metadata.get('distribution', PACKAGED_DISTRIBUTION)} {metadata['package_path']}"
-            ),
-            provenance=tapir_provenance(metadata),
-        )
+        snapshot = _load_registry(payload, metadata)
     except SchemaRegistryError as exc:
         _refuse(f"validation-failed:{exc.code}")
     return payload, snapshot
+
+
+def build_snapshot(
+    command_definitions: bytes,
+    common_schema_definitions: bytes,
+    license_bytes: bytes,
+    *,
+    version: str,
+    commit: str,
+    observed_assets: ObservedAssets | None,
+    expected_input_hashes: dict[str, str] | None = None,
+) -> ValidatedSnapshot:
+    """Generate a validated package or cache snapshot from commit-addressed inputs.
+
+    None for observed_assets means a packaged snapshot; runtime updates must
+    supply the actual release observations. Pinned reproduction supplies the
+    independently recorded input hashes rather than recomputing expectations.
+    """
+
+    verify_license_identity(license_bytes, PINNED_LICENSE_SHA256)
+    input_hashes = expected_input_hashes
+    if input_hashes is None:
+        input_hashes = {
+            "command_definitions.js": sha256_hex(command_definitions),
+            "common_schema_definitions.js": sha256_hex(common_schema_definitions),
+        }
+    packaged = observed_assets is None
+    metadata = snapshot_metadata(
+        provider_version=version,
+        package_path=PACKAGED_PACKAGE_PATH if packaged else CACHE_PACKAGE_PATH,
+        upstream_repository=UPSTREAM_REPOSITORY_URL,
+        upstream_tag=version,
+        upstream_commit=commit,
+        license_name=PINNED_LICENSE_NAME,
+        input_hashes=input_hashes,
+        generator=GENERATOR_SCRIPT_IDENTITY if packaged else GENERATOR_IDENTITY,
+        distribution=None if packaged else CACHE_DISTRIBUTION,
+        observed_assets=None if observed_assets is None else observed_assets.as_json(),
+    )
+    document = transform_inputs(command_definitions, common_schema_definitions, metadata=metadata)
+    payload, snapshot = serialize_validated_tapir_snapshot(document)
+    return ValidatedSnapshot(payload, identity_from_metadata(metadata, payload), snapshot)
 
 
 __all__ = [
@@ -1026,10 +1022,7 @@ __all__ = [
     "OBSERVED_ASSET_KEYS",
     "OBSERVED_ASSET_PLATFORMS",
     "PACKAGED_DISTRIBUTION",
-    "PACKAGED_INPUT_SHA256",
     "PACKAGED_PACKAGE_PATH",
-    "PACKAGED_PROVIDER_VERSION",
-    "PACKAGED_UPSTREAM_COMMIT",
     "PINNED_LICENSE_NAME",
     "PINNED_LICENSE_SHA256",
     "PROVIDER_IDENTITY",
@@ -1042,18 +1035,17 @@ __all__ = [
     "TAPIR_CACHE_METADATA_KEYS",
     "TAPIR_METADATA_FORMAT",
     "TAPIR_PACKAGED_METADATA_KEYS",
-    "TAPIR_UPSTREAM_REPOSITORY",
     "TapirSnapshotIdentity",
     "TapirSnapshotMetadataError",
     "TapirSourceError",
+    "ValidatedSnapshot",
     "assemble_tapir_document",
+    "build_snapshot",
     "identity_from_metadata",
-    "load_packaged_identity",
-    "load_tapir_identity",
+    "load_packaged_snapshot",
     "parse_command_definitions",
     "parse_common_schema_definitions",
     "require_distribution",
-    "require_packaged_provenance",
     "serialize_tapir_snapshot",
     "serialize_validated_tapir_snapshot",
     "sha256_hex",

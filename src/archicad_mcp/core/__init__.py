@@ -5,8 +5,6 @@ from archicad_mcp.core.errors import (
     ArchicadConnectionError,
     ArchicadError,
     CommandError,
-    ScriptError,
-    ScriptTimeoutError,
     TapirNotAvailableError,
 )
 from archicad_mcp.core.manager import ConnectionManager
@@ -19,7 +17,5 @@ __all__ = [
     "CommandError",
     "ConnectionManager",
     "PropertyCache",
-    "ScriptError",
-    "ScriptTimeoutError",
     "TapirNotAvailableError",
 ]

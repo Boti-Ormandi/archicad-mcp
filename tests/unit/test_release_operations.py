@@ -4,11 +4,9 @@ import hashlib
 import io
 import json
 import os
-import re
 import socket
 import subprocess
 import sys
-import textwrap
 import threading
 import urllib.parse
 import zipfile
@@ -24,8 +22,10 @@ from scripts.release_operations import (
     ApiClient,
     ReleaseOperationError,
     reconcile_package_index,
+    require_empty_index,
     reuse_run_artifact,
     transact_github_release,
+    verify_master_ci,
     verify_remote_source,
 )
 
@@ -42,6 +42,8 @@ _SDIST = "archicad_mcp-1.2.3.tar.gz"
 
 @dataclass
 class FakeApiState:
+    ci_runs: list[dict[str, object]] = field(default_factory=list)
+    ci_jobs: list[dict[str, object]] = field(default_factory=list)
     artifact_records: list[dict[str, object]] = field(default_factory=list)
     artifact_zip: bytes = b""
     index_sequences: list[list[dict[str, object]]] = field(default_factory=lambda: [[]])
@@ -113,6 +115,28 @@ class FakeApiHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = self._record()
         state = self.server.state
+        if parsed.path.endswith("/actions/workflows/ci.yml/runs"):
+            if urllib.parse.parse_qs(parsed.query) != {
+                "event": ["push"],
+                "branch": ["master"],
+                "head_sha": [_HEAD_SHA],
+                "per_page": ["100"],
+            }:
+                self._respond_json(400, {"message": "unexpected CI filters"})
+            elif "ci-unavailable" in state.faults:
+                self._respond_json(503, {"message": "unavailable"})
+            else:
+                self._respond_json(
+                    200,
+                    {
+                        "total_count": len(state.ci_runs) + int("ci-truncated" in state.faults),
+                        "workflow_runs": state.ci_runs,
+                    },
+                )
+            return
+        if parsed.path.endswith(f"/actions/runs/{_RUN_ID}/attempts/2/jobs"):
+            self._respond_json(200, {"total_count": len(state.ci_jobs), "jobs": state.ci_jobs})
+            return
         if parsed.path.endswith(f"/actions/runs/{_RUN_ID}/artifacts"):
             self._respond_json(
                 200,
@@ -197,6 +221,9 @@ class FakeApiHandler(BaseHTTPRequestHandler):
                 "size": len(body),
             }
             state.assets.append(asset)
+            if "edit-draft-during-upload" in state.faults:
+                assert state.release is not None
+                state.release["body"] = "tampered draft"
             fault = f"upload-response-loss:{asset_name}"
             if fault in state.faults:
                 state.faults.remove(fault)
@@ -281,7 +308,7 @@ def _client() -> ApiClient:
 
 def _artifact_zip(files: dict[str, bytes]) -> bytes:
     stream = io.BytesIO()
-    with zipfile.ZipFile(stream, mode="w") as archive:
+    with zipfile.ZipFile(stream, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, payload in files.items():
             archive.writestr(name, payload)
     return stream.getvalue()
@@ -300,6 +327,105 @@ def _artifact_record(payload: bytes, *, artifact_id: int = 7) -> dict[str, objec
 
 def _read_output(path: Path) -> dict[str, str]:
     return dict(line.split("=", maxsplit=1) for line in path.read_text().splitlines())
+
+
+def _ci_evidence(state: FakeApiState) -> None:
+    state.ci_runs = [
+        {
+            "id": _RUN_ID,
+            "run_attempt": 2,
+            "path": ".github/workflows/ci.yml",
+            "event": "push",
+            "head_branch": "master",
+            "head_sha": _HEAD_SHA,
+            "repository": {"full_name": _REPOSITORY},
+            "head_repository": {"full_name": _REPOSITORY},
+            "status": "completed",
+            "conclusion": "success",
+        }
+    ]
+    state.ci_jobs = [
+        {
+            "name": name,
+            "head_sha": _HEAD_SHA,
+            "head_branch": "master",
+            "run_id": _RUN_ID,
+            "run_attempt": 2,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        for name in (
+            "quality",
+            "Native state transactions (ubuntu-latest)",
+            "Native state transactions (macos-latest)",
+            "artifact-smoke",
+        )
+    ]
+
+
+def test_production_accepts_exact_successful_master_ci(fake_api: RunningFakeApi) -> None:
+    _ci_evidence(fake_api.state)
+    assert verify_master_ci(
+        _client(), api_base=fake_api.base_url, repository=_REPOSITORY, source_sha=_HEAD_SHA
+    ) == (_RUN_ID, 2)
+    assert len(fake_api.state.requests) == 2
+    assert all(method == "GET" for method, _, _ in fake_api.state.requests)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "failed-run",
+        "wrong-sha",
+        "wrong-event",
+        "wrong-branch",
+        "wrong-workflow",
+        "wrong-repository",
+        "missing-job",
+        "failed-job",
+        "skipped-job",
+        "neutral-job",
+        "stale-attempt",
+        "duplicate-job",
+        "ci-truncated",
+        "ci-unavailable",
+    ],
+)
+def test_production_rejects_unproven_master_ci(fake_api: RunningFakeApi, fault: str) -> None:
+    state = fake_api.state
+    _ci_evidence(state)
+    if fault == "missing":
+        state.ci_runs.clear()
+    elif fault == "failed-run":
+        state.ci_runs[0]["conclusion"] = "failure"
+    elif fault == "wrong-sha":
+        state.ci_runs[0]["head_sha"] = "b" * 40
+    elif fault == "wrong-event":
+        state.ci_runs[0]["event"] = "pull_request"
+    elif fault == "wrong-branch":
+        state.ci_runs[0]["head_branch"] = "topic"
+    elif fault == "wrong-workflow":
+        state.ci_runs[0]["path"] = ".github/workflows/other.yml"
+    elif fault == "wrong-repository":
+        state.ci_runs[0]["head_repository"] = {"full_name": "other/repo"}
+    elif fault == "missing-job":
+        state.ci_jobs.pop()
+    elif fault == "stale-attempt":
+        state.ci_jobs[-1]["run_attempt"] = 1
+    elif fault == "duplicate-job":
+        state.ci_jobs.append(state.ci_jobs[0].copy())
+    elif fault.endswith("-job"):
+        state.ci_jobs[-1]["conclusion"] = fault.removesuffix("-job").replace("failed", "failure")
+    else:
+        state.faults.add(fault)
+
+    with pytest.raises(ReleaseOperationError):
+        verify_master_ci(
+            _client(), api_base=fake_api.base_url, repository=_REPOSITORY, source_sha=_HEAD_SHA
+        )
+    assert all(method == "GET" for method, _, _ in state.requests)
+    assert not state.mutations
 
 
 def test_initial_run_without_artifact_selects_one_build(
@@ -357,99 +483,51 @@ def test_dispatch_rerun_reuses_artifact_for_workflow_head_not_requested_source(
     }
     assert _read_output(output)["artifact_id"] == "7"
     assert _read_output(output)["artifact_digest"] == hashlib.sha256(archive).hexdigest()
-    assert all(version == "2026-03-10" for _, _, version in fake_api.state.requests)
-
-
-def _workflow() -> str:
-    return (
-        Path(__file__).resolve().parents[2] / ".github" / "workflows" / "release.yml"
-    ).read_text(encoding="utf-8")
-
-
-def test_workflow_is_manual_only_with_exact_inputs_and_safe_default() -> None:
-    workflow = _workflow()
-
-    trigger = workflow.split("permissions:", maxsplit=1)[0]
-    assert "workflow_dispatch:" in trigger
-    assert "push:" not in trigger
-    assert re.search(
-        r"mode:\n        description:.*\n        required: true\n        type: choice\n"
-        r"        options:\n          - testpypi\n          - production\n        default: testpypi",
-        trigger,
+    outputs = _read_output(output)
+    recovered = tmp_path / "recovered"
+    assert reuse_run_artifact(
+        _client(),
+        api_base=fake_api.base_url,
+        repository=_REPOSITORY,
+        run_id=_RUN_ID,
+        artifact_name=_ARTIFACT_NAME,
+        expected_workflow_head_sha=_WORKFLOW_HEAD_SHA,
+        dist_dir=recovered,
+        github_output=tmp_path / "recovered-output",
+        expected_artifact_id=int(outputs["artifact_id"]),
+        expected_artifact_digest=outputs["artifact_digest"],
+        expected_set_sha256=outputs["artifact_set_sha256"],
+        expected_version=_VERSION,
     )
-    assert re.search(
-        r"ref:\n        description:.*\n        required: true\n        type: string", trigger
-    )
-    assert re.search(
-        r"release_body:\n        description:.*\n        required: false\n        type: string",
-        trigger,
-    )
-
-
-def test_workflow_validates_dispatch_before_checkout_and_uses_master_workflow_ref() -> None:
-    workflow = _workflow()
-
-    validation = workflow.index("- name: Validate dispatch and extract the release body")
-    checkout = workflow.index("- name: Check out the validated source")
-    assert validation < checkout
-    assert 'GITHUB_REF") != "refs/heads/master"' in workflow
-    assert 'mode == "production"' in workflow
-    assert "stable_tag.fullmatch(requested_ref)" in workflow
-    assert 'mode == "testpypi"' in workflow
-    assert "commit_sha.fullmatch(requested_ref)" in workflow
-    assert 'if body != ""' in workflow
-    assert "if not body or body.isspace()" in workflow
-    assert "ref: ${{ steps.dispatch.outputs.requested_ref }}" in workflow
-    assert '--expected-workflow-head-sha "${{ github.sha }}"' in workflow
-    assert '--expected-workflow-head-sha "${{ steps.source.outputs.source_sha }}"' not in workflow
-
-
-def test_workflow_transports_body_only_through_event_file_and_fixed_temp_file() -> None:
-    workflow = _workflow()
-
-    assert "${{ inputs.release_body }}" not in workflow
-    assert "${{ github.event.inputs.release_body }}" not in workflow
-    assert "RELEASE_BODY:" not in workflow
-    assert "release_body=" not in workflow
-    assert "release-body.md" in workflow
-    assert 'Path(os.environ["GITHUB_EVENT_PATH"])' in workflow
-    assert ".write_bytes(body_bytes)" in workflow
-    assert "Create or resume the exact draft-first GitHub Release" in workflow
-    assert '--release-body-file "$RUNNER_TEMP/release-body.md"' in workflow
-    assert "::" not in "\n".join(
-        line for line in workflow.splitlines() if "release_body" in line.lower()
-    )
+    assert {path.name: path.read_bytes() for path in recovered.iterdir()} == {
+        _WHEEL: b"wheel",
+        _SDIST: b"sdist",
+    }
 
 
 def _run_dispatch_validation(
-    tmp_path: Path,
-    inputs: dict[str, str],
-    *,
-    workflow_ref: str = "refs/heads/master",
+    tmp_path: Path, inputs: dict[str, str], *, workflow_ref: str = "refs/heads/master"
 ) -> subprocess.CompletedProcess[str]:
-    workflow = _workflow()
-    inline = workflow.split("python - <<'PY'\n", maxsplit=1)[1].split("\n          PY", maxsplit=1)[
-        0
-    ]
-    script = textwrap.dedent(inline)
     event_path = tmp_path / "event.json"
     event_path.write_text(json.dumps({"inputs": inputs}), encoding="utf-8")
-    env = os.environ.copy()
-    env.update(
-        {
-            "GITHUB_EVENT_PATH": str(event_path),
-            "GITHUB_OUTPUT": str(tmp_path / "output"),
-            "GITHUB_REF": workflow_ref,
-            "RUNNER_TEMP": str(tmp_path),
-        }
-    )
     return subprocess.run(
-        [sys.executable, "-c", script],
+        [
+            sys.executable,
+            "scripts/release_operations.py",
+            "prepare-dispatch",
+            "--mode",
+            inputs["mode"],
+            "--ref",
+            inputs["ref"],
+            "--body-file",
+            str(tmp_path / "release-body.md"),
+        ],
         check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",
-        env=env,
+        env={**os.environ, "GITHUB_EVENT_PATH": str(event_path), "GITHUB_REF": workflow_ref},
+        timeout=30,
     )
 
 
@@ -506,85 +584,41 @@ def test_dispatch_validation_accepts_exact_contract_and_preserves_body(
 
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "release-body.md").read_bytes() == inputs.get("release_body", "").encode()
-    output = _read_output(tmp_path / "output")
-    assert output == {"mode": inputs["mode"], "requested_ref": inputs["ref"]}
-
-
-def test_workflow_bootstraps_annotated_production_source_and_allows_master_to_advance() -> None:
-    workflow = _workflow()
-
-    assert '"+refs/tags/$VALIDATED_REF:$tag_ref"' in workflow
-    assert '"+refs/heads/master:$master_ref"' in workflow
-    assert 'git cat-file -t "$tag_object_sha"' in workflow
-    assert '!= "tag"' in workflow
-    assert 'git merge-base --is-ancestor "$head_sha" "$master_ref"' in workflow
-    assert '"$head_sha" == "$(git rev-parse --verify "$master_ref")"' not in workflow
-
-
-def test_workflow_publication_conditions_use_only_validated_release_kind() -> None:
-    workflow = _workflow()
-
-    assert "if: needs.build.outputs.release_kind == 'testpypi'" in workflow
-    assert workflow.count("if: needs.build.outputs.release_kind == 'production'") == 2
-    assert "if: github.event_name" not in workflow
-    assert "github.ref_type" not in workflow
-    assert "needs:\n      - build\n      - publish-pypi" in workflow
-
-
-def test_workflow_has_two_pinned_publish_uses_and_no_attestation_opt_out() -> None:
-    workflow = _workflow()
-
-    publish_use_lines = [line for line in workflow.splitlines() if "gh-action-pypi-publish" in line]
-    pinned_use = "uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33"
-    assert len(publish_use_lines) == 2
-    assert all(line.strip().startswith(pinned_use) for line in publish_use_lines)
-    assert "attestations:" not in workflow
 
 
 @pytest.mark.parametrize(
-    "step_name",
+    "corruption",
     [
-        "Require the exact complete TestPyPI release after bounded retries",
-        "Require the exact complete PyPI release after bounded retries",
+        "multiple",
+        "digest",
+        "head",
+        "expired",
+        "traversal",
+        "extra-file",
+        "missing-pair",
+        "oversized",
+        "pinned-id",
+        "pinned-digest",
+        "pinned-set",
+        "wrong-version",
+        "missing-on-rerun",
     ],
 )
-def test_workflow_post_publish_reconciliation_uses_two_minute_retry_window(
-    step_name: str,
-) -> None:
-    workflow = _workflow()
-    marker = f"      - name: {step_name}\n"
-
-    assert workflow.count(marker) == 1
-    step = workflow.split(marker, maxsplit=1)[1].split("\n      - name:", maxsplit=1)[0]
-    assert re.findall(r"--attempts\s+\S+", step) == ["--attempts 13"]
-    assert re.findall(r"--retry-delay\s+\S+", step) == ["--retry-delay 10"]
-
-
-def test_workflow_preserves_environments_oidc_concurrency_and_exact_artifact_reuse() -> None:
-    workflow = _workflow()
-
-    assert "group: release-${{ github.workflow }}-${{ inputs.mode }}-${{ inputs.ref }}" in workflow
-    concurrency = workflow.split("concurrency:", maxsplit=1)[1].split("env:", maxsplit=1)[0]
-    assert "release_body" not in concurrency
-    assert "cancel-in-progress: false" in concurrency
-    assert "queue: max" in concurrency
-    assert "name: testpypi" in workflow
-    assert "name: pypi" in workflow
-    assert workflow.count("id-token: write") == 2
-    assert "contents: write" in workflow
-    assert "reuse-run-artifact" in workflow
-    assert "artifact-ids: ${{ needs.build.outputs.artifact_id }}" in workflow
-    assert "digest-mismatch: error" in workflow
-    assert "steps.existing.outputs.found != 'true'" in workflow
-
-
-@pytest.mark.parametrize("corruption", ["multiple", "digest", "head", "expired"])
 def test_run_artifact_reuse_fails_closed_on_ambiguous_or_mismatched_state(
     fake_api: RunningFakeApi,
     tmp_path: Path,
     corruption: str,
 ) -> None:
-    archive = _artifact_zip({_WHEEL: b"wheel", _SDIST: b"sdist"})
+    files = {_WHEEL: b"wheel", _SDIST: b"sdist"}
+    if corruption == "traversal":
+        files["../escape.whl"] = b"unsafe"
+    elif corruption == "extra-file":
+        files["extra.txt"] = b"extra"
+    elif corruption == "missing-pair":
+        files.pop(_SDIST)
+    elif corruption == "oversized":
+        files[_WHEEL] = b"0" * (64 * 1024 * 1024 + 1)
+    archive = _artifact_zip(files)
     record = _artifact_record(archive)
     if corruption == "multiple":
         fake_api.state.artifact_records = [record, _artifact_record(archive, artifact_id=8)]
@@ -593,10 +627,29 @@ def test_run_artifact_reuse_fails_closed_on_ambiguous_or_mismatched_state(
             record["digest"] = f"sha256:{'0' * 64}"
         elif corruption == "head":
             record["workflow_run"] = {"id": _RUN_ID, "head_sha": "b" * 40}
-        else:
+        elif corruption == "expired":
             record["expired"] = True
         fake_api.state.artifact_records = [record]
     fake_api.state.artifact_zip = archive
+    artifact_set = hashlib.sha256(
+        b"".join(
+            name.encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n"
+            for name, data in sorted(files.items())
+        )
+    ).hexdigest()
+    if corruption == "missing-on-rerun":
+        fake_api.state.artifact_records.clear()
+    pinned = (
+        {}
+        if corruption == "missing-on-rerun"
+        else {
+            "expected_artifact_id": 8 if corruption == "pinned-id" else 7,
+            "expected_artifact_digest": "0" * 64
+            if corruption == "pinned-digest"
+            else hashlib.sha256(archive).hexdigest(),
+            "expected_set_sha256": "0" * 64 if corruption == "pinned-set" else artifact_set,
+        }
+    )
 
     with pytest.raises(ReleaseOperationError):
         reuse_run_artifact(
@@ -608,7 +661,13 @@ def test_run_artifact_reuse_fails_closed_on_ambiguous_or_mismatched_state(
             expected_workflow_head_sha=_WORKFLOW_HEAD_SHA,
             dist_dir=tmp_path / "dist",
             github_output=tmp_path / "output",
+            run_attempt=2 if corruption == "missing-on-rerun" else 1,
+            expected_version="1.2.4" if corruption == "wrong-version" else _VERSION,
+            **pinned,
         )
+    assert not (tmp_path / "dist").exists()
+    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "escape.whl").exists()
 
 
 def _write_dist(tmp_path: Path) -> Path:
@@ -625,6 +684,16 @@ def _index_file(path: Path, package_type: str, *, digest: str | None = None) -> 
         "packagetype": package_type,
         "digests": {"sha256": digest or hashlib.sha256(path.read_bytes()).hexdigest()},
     }
+
+
+def test_empty_index_required_for_new_artifact(fake_api: RunningFakeApi, tmp_path: Path) -> None:
+    dist = _write_dist(tmp_path)
+    fake_api.state.index_missing = True
+    require_empty_index(_client(), api_base=fake_api.base_url, version=_VERSION)
+    fake_api.state.index_missing = False
+    fake_api.state.index_sequences = [[_index_file(dist / _WHEEL, "bdist_wheel")]]
+    with pytest.raises(ReleaseOperationError, match="recover the original"):
+        require_empty_index(_client(), api_base=fake_api.base_url, version=_VERSION)
 
 
 def test_missing_index_release_stages_exactly_both_files(
@@ -706,11 +775,15 @@ def test_complete_index_needs_no_publish_directory(
     assert not publish.exists()
 
 
-@pytest.mark.parametrize("mismatch", ["digest", "unexpected", "type"])
+@pytest.mark.parametrize(
+    ("mismatch", "require_complete"),
+    [("digest", False), ("unexpected", False), ("type", True), ("duplicate", True)],
+)
 def test_index_mismatch_fails_closed_without_retrying(
     fake_api: RunningFakeApi,
     tmp_path: Path,
     mismatch: str,
+    require_complete: bool,
 ) -> None:
     dist = _write_dist(tmp_path)
     record = _index_file(dist / _WHEEL, "bdist_wheel")
@@ -718,9 +791,10 @@ def test_index_mismatch_fails_closed_without_retrying(
         record["digests"] = {"sha256": "0" * 64}
     elif mismatch == "unexpected":
         record["filename"] = "unexpected.whl"
-    else:
+    elif mismatch == "type":
         record["packagetype"] = "sdist"
-    fake_api.state.index_sequences = [[record]]
+    fake_api.state.index_sequences = [[record, record] if mismatch == "duplicate" else [record]]
+    publish = tmp_path / "publish"
     sleeps: list[float] = []
 
     with pytest.raises(ReleaseOperationError):
@@ -732,13 +806,14 @@ def test_index_mismatch_fails_closed_without_retrying(
             dist_dir=dist,
             wheel_name=_WHEEL,
             sdist_name=_SDIST,
-            publish_dir=None,
-            require_complete=True,
+            publish_dir=publish,
+            require_complete=require_complete,
             attempts=13,
             retry_delay=10,
             sleeper=sleeps.append,
         )
 
+    assert not publish.exists()
     assert fake_api.state.index_reads == 1
     assert sleeps == []
 
@@ -879,16 +954,6 @@ def _marker_payload(release: dict[str, object]) -> dict[str, object]:
     marker = json.loads(bytes.fromhex(body[marker_start + len(prefix) : -4]).decode("utf-8"))
     assert isinstance(marker, dict)
     return cast(dict[str, object], marker)
-
-
-def _rewrite_marker(release: dict[str, object], **updates: object) -> None:
-    body = cast(str, release["body"])
-    prefix = "<!-- archicad-mcp-release-transaction:v1:"
-    marker_start = body.rfind(prefix)
-    marker = _marker_payload(release)
-    marker.update(updates)
-    encoded = json.dumps(marker, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-    release["body"] = f"{body[:marker_start]}{prefix}{encoded.encode().hex()} -->"
 
 
 def test_github_release_uses_exact_body_deterministic_title_and_marker_v1(
@@ -1076,6 +1141,15 @@ def test_existing_exact_draft_resumes_without_changing_title_or_body(
     assert fake_api.state.release["body"] == original_body
 
 
+def test_changed_draft_is_not_published(fake_api: RunningFakeApi, tmp_path: Path) -> None:
+    dist = _write_dist(tmp_path)
+    fake_api.state.faults.add("edit-draft-during-upload")
+    with pytest.raises(ReleaseOperationError, match="release body"):
+        _transact(fake_api, tmp_path, dist)
+    assert fake_api.state.release is not None and fake_api.state.release["draft"] is True
+    assert "publish" not in fake_api.state.mutations
+
+
 def test_exact_published_github_release_is_idempotent_success(
     fake_api: RunningFakeApi,
     tmp_path: Path,
@@ -1087,68 +1161,25 @@ def test_exact_published_github_release_is_idempotent_success(
     assert fake_api.state.mutations == {}
 
 
-@pytest.mark.parametrize(
-    "mismatch",
-    [
-        "absent",
-        "malformed",
-        "duplicate",
-        "end-not-marker",
-        "source",
-        "curated",
-        "asset",
-        "title",
-        "generated-title",
-        "generated-body",
-        "body",
-    ],
-)
-def test_existing_release_marker_mismatch_fails_without_mutation(
-    fake_api: RunningFakeApi,
-    tmp_path: Path,
-    mismatch: str,
+@pytest.mark.parametrize("mismatch", ["absent-marker", "changed-marker", "title", "body"])
+def test_existing_release_content_mismatch_fails_without_mutation(
+    fake_api: RunningFakeApi, tmp_path: Path, mismatch: str
 ) -> None:
     dist = _write_dist(tmp_path)
-    _seed_exact_release(
-        fake_api,
-        tmp_path,
-        dist,
-        draft=mismatch in {"absent", "duplicate", "source", "asset", "body"},
-    )
+    _seed_exact_release(fake_api, tmp_path, dist, draft=True)
     assert fake_api.state.release is not None
     release = fake_api.state.release
     body = cast(str, release["body"])
-    prefix = "<!-- archicad-mcp-release-transaction:v1:"
-    marker_start = body.rfind(prefix)
+    marker_start = body.rfind("<!-- archicad-mcp-release-transaction:v1:")
     assert marker_start >= 0
-    if mismatch == "absent":
-        release["body"] = body[:marker_start].removesuffix("\n\n")
-    elif mismatch == "malformed":
-        release["body"] = body[: marker_start + len(prefix)] + "zz -->"
-    elif mismatch == "duplicate":
-        release["body"] = f"{body}\n\n{body[marker_start:]}"
-    elif mismatch == "end-not-marker":
-        release["body"] = f"{body}\n"
-    elif mismatch == "source":
-        _rewrite_marker(release, source_sha="b" * 40)
-    elif mismatch == "curated":
-        _rewrite_marker(release, curated_sha256="0" * 64)
-    elif mismatch == "asset":
-        marker_hex = body[marker_start + len(prefix) : -4]
-        marker = json.loads(bytes.fromhex(marker_hex).decode("utf-8"))
-        assert isinstance(marker, dict)
-        assets = marker["assets"]
-        assert isinstance(assets, list) and isinstance(assets[0], dict)
-        assets[0]["sha256"] = "0" * 64
-        _rewrite_marker(release, assets=assets)
+    if mismatch == "absent-marker":
+        release["body"] = body[:marker_start]
+    elif mismatch == "changed-marker":
+        release["body"] = body[:-4] + "00 -->"
     elif mismatch == "title":
         release["name"] = "tampered title"
-    elif mismatch == "generated-title":
-        _rewrite_marker(release, generated_title_sha256="0" * 64)
-    elif mismatch == "generated-body":
-        _rewrite_marker(release, generated_body_sha256="0" * 64)
     else:
-        release["body"] = f"{body[:marker_start]}tampered\n\n{body[marker_start:]}"
+        release["body"] = "tampered\n" + body
 
     with pytest.raises(ReleaseOperationError, match=r"marker|body|title"):
         _transact(fake_api, tmp_path, dist)

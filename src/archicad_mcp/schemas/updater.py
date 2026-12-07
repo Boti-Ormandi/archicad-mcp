@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.resources import files
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal
 
 import aiohttp
 from filelock import BaseFileLock
@@ -53,37 +53,27 @@ from archicad_mcp.schemas.cache_store import (
 )
 from archicad_mcp.schemas.github_release import (
     ATTEMPT_TIMEOUT_SECONDS,
-    REQUEST_TIMEOUT_SECONDS,
     UPSTREAM_REPOSITORY_URL,
-    FetchOutcome,
     GitHubReleaseError,
     TapirReleaseAcquisition,
     acquire_latest_stable_release,
-    github_request_headers,
-    minimal_request_headers,
-    releases_page_one_url,
+    aiohttp_fetch,
 )
 from archicad_mcp.schemas.registry import (
     ProviderSnapshot,
     SchemaRegistryError,
-    load_provider_snapshot,
 )
 from archicad_mcp.schemas.semver import SemverValidationError, compare_semver
 from archicad_mcp.schemas.tapir_source import (
     CACHE_DISTRIBUTION,
     PINNED_LICENSE_NAME,
-    PINNED_LICENSE_SHA256,
-    PROVIDER_IDENTITY,
     TapirSnapshotIdentity,
     TapirSnapshotMetadataError,
     TapirSourceError,
-    identity_from_metadata,
-    load_packaged_identity,
-    serialize_validated_tapir_snapshot,
+    ValidatedSnapshot,
+    build_snapshot,
+    load_packaged_snapshot,
     sha256_hex,
-    snapshot_metadata,
-    transform_inputs,
-    verify_license_identity,
 )
 
 logger = logging.getLogger(__name__)
@@ -209,73 +199,18 @@ def load_packaged_tapir() -> PackagedTapir:
     """Load and validate the packaged Tapir snapshot from package resources.
 
     The strict reader enforces canonical bytes, exact document shape, and the
-    tracked packaged provenance pins before any registry construction.
+    fixed packaged provenance policy before any registry construction.
     """
 
     payload = files("archicad_mcp.schemas").joinpath("tapir.json").read_bytes()
-    provider_version, provenance, identity = load_packaged_identity(payload)
-    if identity.distribution != "packaged":
-        raise TapirSnapshotMetadataError("unexpected_tapir_distribution")
-    snapshot = load_provider_snapshot(
-        payload,
-        provider=PROVIDER_IDENTITY,
-        provider_version=provider_version,
-        distribution=f"packaged {identity.package_path}",
-        provenance=provenance,
-    )
+    validated = load_packaged_snapshot(payload)
     return PackagedTapir(
         payload=payload,
-        provider_version=provider_version,
-        provenance=provenance,
-        identity=identity,
-        snapshot=snapshot,
+        provider_version=validated.identity.version,
+        provenance=validated.snapshot.provenance,
+        identity=validated.identity,
+        snapshot=validated.snapshot,
     )
-
-
-def _aiohttp_fetch(
-    session: aiohttp.ClientSession,
-    *,
-    stored_etag: str | None,
-) -> Any:
-    """Build the bounded no-redirect transport for one acquisition attempt."""
-
-    async def fetch(url: str, maximum: int) -> FetchOutcome:
-        conditional = url == releases_page_one_url()
-        headers = (
-            github_request_headers(stored_etag) if conditional else minimal_request_headers(url)
-        )
-        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
-        try:
-            async with session.get(
-                url, headers=headers, timeout=timeout, allow_redirects=False
-            ) as response:
-                status = response.status
-                response_headers = {
-                    str(key): str(value)
-                    for key, value in response.headers.items()
-                    if key.lower() in {"etag", "link"}
-                }
-                raw_length = response.headers.get("Content-Length")
-                if raw_length is not None and (
-                    not raw_length.isascii() or not raw_length.isdigit()
-                ):
-                    raise GitHubReleaseError("response-size")
-                if raw_length is not None and int(raw_length) > maximum:
-                    raise GitHubReleaseError("response-size")
-                if status == 304:
-                    return FetchOutcome(status=status, headers=response_headers, body=None)
-                captured = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    captured.extend(chunk)
-                    if len(captured) > maximum:
-                        raise GitHubReleaseError("response-size")
-                return FetchOutcome(status=status, headers=response_headers, body=bytes(captured))
-        except TimeoutError as exc:
-            raise GitHubReleaseError("network-timeout") from exc
-        except aiohttp.ClientError as exc:
-            raise GitHubReleaseError("network-client") from exc
-
-    return fetch
 
 
 class AttemptTimeout(TimeoutError):
@@ -587,11 +522,11 @@ async def _attempt(
     if fetch is not None:
         acquisition = await acquire_latest_stable_release(fetch, stored_etag=stored_etag)
     elif session is not None:
-        transport = _aiohttp_fetch(session, stored_etag=stored_etag)
+        transport = aiohttp_fetch(session, stored_etag=stored_etag)
         acquisition = await acquire_latest_stable_release(transport, stored_etag=stored_etag)
     else:
         async with aiohttp.ClientSession() as owned_session:
-            transport = _aiohttp_fetch(owned_session, stored_etag=stored_etag)
+            transport = aiohttp_fetch(owned_session, stored_etag=stored_etag)
             acquisition = await acquire_latest_stable_release(transport, stored_etag=stored_etag)
     return await _complete_attempt(
         packaged,
@@ -630,10 +565,17 @@ async def _complete_attempt(
     it, and 304 keeps it.
     """
 
-    candidate: _ValidatedCandidate | None = None
+    candidate: ValidatedSnapshot | None = None
     pre_read: CacheSnapshotResult | None = None
     if acquisition is not None:
-        candidate = _build_candidate(acquisition)
+        candidate = build_snapshot(
+            acquisition.command_definitions,
+            acquisition.common_schema_definitions,
+            acquisition.license_bytes,
+            version=acquisition.version,
+            commit=acquisition.commit,
+            observed_assets=acquisition.observed_assets,
+        )
         # Cancellation checkpoint after synchronous transform/registry work.
         await asyncio.sleep(0)
         _assert_attempt_budget(deadline)
@@ -734,46 +676,6 @@ def _cached_identity(pre_read: CacheSnapshotResult | None) -> TapirSnapshotIdent
     if pre_read is None or pre_read.cached is None:
         return None
     return identity_of_cached(pre_read.cached)
-
-
-def _candidate_metadata(acquisition: TapirReleaseAcquisition) -> dict[str, Any]:
-    """Build the user-cache metadata record for one verified acquisition."""
-
-    return snapshot_metadata(
-        provider_version=acquisition.version,
-        distribution=CACHE_DISTRIBUTION,
-        package_path=CACHE_SNAPSHOT_RELATIVE_PATH,
-        upstream_repository=UPSTREAM_REPOSITORY_URL,
-        upstream_tag=acquisition.tag,
-        upstream_commit=acquisition.commit,
-        license_name=PINNED_LICENSE_NAME,
-        input_hashes={
-            "command_definitions.js": sha256_hex(acquisition.command_definitions),
-            "common_schema_definitions.js": sha256_hex(acquisition.common_schema_definitions),
-        },
-        observed_assets=acquisition.observed_assets.as_json(),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _ValidatedCandidate:
-    payload: bytes
-    identity: TapirSnapshotIdentity
-    snapshot: ProviderSnapshot
-
-
-def _build_candidate(acquisition: TapirReleaseAcquisition) -> _ValidatedCandidate:
-    """Transform, validate, and serialize one candidate into canonical bytes."""
-
-    verify_license_identity(acquisition.license_bytes, PINNED_LICENSE_SHA256)
-    document = transform_inputs(
-        acquisition.command_definitions,
-        acquisition.common_schema_definitions,
-        metadata=_candidate_metadata(acquisition),
-    )
-    payload, snapshot = serialize_validated_tapir_snapshot(document)
-    metadata = cast(dict[str, Any], document["_metadata"])
-    return _ValidatedCandidate(payload, identity_from_metadata(metadata, payload), snapshot)
 
 
 def identity_of_cached(cached: CachedSnapshot) -> TapirSnapshotIdentity:

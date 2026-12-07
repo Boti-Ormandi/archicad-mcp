@@ -17,16 +17,15 @@ from archicad_mcp.config import (
     DEFAULT_TRANSPORT,
     EXECUTION_MODEL,
     OFFICIAL_PORTS,
-    get_runtime_config,
 )
 from archicad_mcp.core.manager import ConnectionManager
-from archicad_mcp.schemas import SchemaCache
 from archicad_mcp.schemas.cache_store import CacheStoreError, read_cached_snapshot
+from archicad_mcp.schemas.registry import load_packaged_native
 from archicad_mcp.schemas.updater import (
-    PackagedTapir,
     UpdateOutcome,
     auto_update_enabled,
     load_packaged_tapir,
+    offline_mode_enabled,
     reset_schema_cache,
     run_update_check,
     schemas_status,
@@ -96,7 +95,7 @@ def _update_environment_payload() -> dict[str, Any]:
 
     offline: bool | None
     try:
-        offline = get_runtime_config().schema_update_mode == "offline"
+        offline = offline_mode_enabled()
     except ValueError:
         offline = None
     auto_enabled: bool | None
@@ -194,9 +193,9 @@ def _check_runtime_imports() -> dict[str, Any]:
 
 def _check_embedded_schemas() -> dict[str, Any]:
     try:
-        cache = SchemaCache()
-        cache.load_embedded()
-        if not cache.commands:
+        native = load_packaged_native()
+        tapir = load_packaged_tapir().snapshot
+        if not native.command_count or not tapir.command_count:
             raise ValueError("no embedded commands were loaded")
     except Exception as exc:
         return {
@@ -210,7 +209,7 @@ def _check_embedded_schemas() -> dict[str, Any]:
     return {
         "status": "ok",
         "code": "SCHEMA_READ_OK",
-        "message": f"Embedded schemas are readable ({len(cache.commands)} commands).",
+        "message": f"Embedded schemas are readable ({native.command_count + tapir.command_count} commands).",
     }
 
 
@@ -336,10 +335,6 @@ def _print_doctor(as_json: bool) -> int:
     return 1 if payload["status"] == "error" else 0
 
 
-def _packaged_for_cli() -> PackagedTapir:
-    return load_packaged_tapir()
-
-
 def _emit_payload(payload: dict[str, Any], as_json: bool) -> int:
     if as_json:
         sys.stdout.write(json.dumps(payload, sort_keys=True) + "\n")
@@ -349,13 +344,13 @@ def _emit_payload(payload: dict[str, Any], as_json: bool) -> int:
 
 
 def _print_schemas_status(as_json: bool) -> int:
-    return _emit_payload(schemas_status(_packaged_for_cli()), as_json)
+    return _emit_payload(schemas_status(load_packaged_tapir()), as_json)
 
 
 async def _manual_update_outcome() -> UpdateOutcome:
     # No session is opened here: offline/lease/TTL refusals happen before the
     # updater creates its own bounded session for an actual network attempt.
-    return await run_update_check(_packaged_for_cli(), manual=True)
+    return await run_update_check(load_packaged_tapir(), manual=True)
 
 
 def _print_schemas_update(as_json: bool) -> int:

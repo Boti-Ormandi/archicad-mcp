@@ -51,13 +51,6 @@ class PropertyCache:
             self._cache[conn.port] = props
         return self._cache[conn.port]
 
-    def clear(self, port: int | None = None) -> None:
-        """Clear cache for a specific port or all ports."""
-        if port is not None:
-            self._cache.pop(port, None)
-        else:
-            self._cache.clear()
-
 
 def filter_properties(
     properties: list[dict[str, Any]],

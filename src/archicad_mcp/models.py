@@ -39,23 +39,3 @@ class ScriptResult(BaseModel):
     error_code: ScriptErrorCode | None = None
     execution_model: Literal["local_user"] = "local_user"
     execution_time_ms: int
-
-
-class CommandDoc(BaseModel):
-    """Documentation for a single command."""
-
-    name: str
-    api: Literal["builtin", "tapir"]
-    category: str
-    description: str
-    parameters_schema: dict[str, Any] | None = None
-    returns_schema: dict[str, Any] | None = None
-    examples: list[dict[str, Any]] = []
-
-
-class DocSearchResult(BaseModel):
-    """Result of documentation search."""
-
-    total: int
-    commands: list[CommandDoc]
-    categories: list[str] | None = None

@@ -4,6 +4,7 @@ dynamic = ["version"]
 description = "MCP server for Archicad automation via Archicad's built-in JSON API, with Tapir add-on support"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE", "LICENSE.tapir"]
 authors = [{ name = "Botond Ormandi" }]
 requires-python = ">=3.11"
 keywords = ["archicad", "tapir", "bim", "aec", "cad", "mcp", "model-context-protocol", "automation"]
@@ -38,7 +39,6 @@ Changelog = "https://github.com/Boti-Ormandi/archicad-mcp/releases"
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
-    "aioresponses-ng>=0.8.2",
     "ruff>=0.15.0",
     "mypy>=1.19.0",
     "pre-commit>=3.6.0",
@@ -105,7 +105,7 @@ warn_redundant_casts = true
 warn_unused_configs = true
 
 [[tool.mypy.overrides]]
-module = ["aiohttp.*", "aioresponses.*", "mcp.*", "openpyxl.*", "rapidfuzz.*"]
+module = ["aiohttp.*", "mcp.*", "openpyxl.*", "rapidfuzz.*"]
 ignore_missing_imports = true
 
 # =============================================================================

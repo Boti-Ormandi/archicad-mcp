@@ -15,7 +15,6 @@ import json
 import math
 import os
 import re
-import tempfile
 import time
 import uuid
 from contextlib import suppress
@@ -26,6 +25,7 @@ from typing import Any, Final, NoReturn, cast
 from filelock import BaseFileLock, UnixFileLock, WindowsFileLock
 from filelock import Timeout as FileLockTimeout
 
+from archicad_mcp.schemas.atomic_file import replace_bytes
 from archicad_mcp.schemas.registry import (
     ProviderSnapshot,
     SchemaRegistryError,
@@ -259,46 +259,11 @@ def release_cache_lock(lock: BaseFileLock) -> None:
             raise CacheStoreError("cache-lock-release") from None
 
 
-def _fsync_directory(path: Path) -> None:
-    if os.name == "nt":
-        return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError:
-        return
-    try:
-        with suppress(OSError):
-            os.fsync(descriptor)
-    finally:
-        with suppress(OSError):
-            os.close(descriptor)
-
-
 def atomically_replace(path: Path, data: bytes) -> None:
-    """Write private staged bytes then replace the final path in one step."""
-
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
-        )
+        replace_bytes(path, data)
     except OSError as exc:
         raise CacheStoreError("cache-write") from exc
-    temporary_path = Path(temporary_name)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary_path, path)
-    except BaseException as exc:
-        with suppress(OSError):
-            temporary_path.unlink(missing_ok=True)
-        if isinstance(exc, OSError):
-            raise CacheStoreError("cache-write") from exc
-        raise
-    _fsync_directory(path.parent)
 
 
 @dataclass(frozen=True, slots=True)
