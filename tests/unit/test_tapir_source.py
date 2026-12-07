@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal, localcontext
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,16 +15,11 @@ from archicad_mcp.schemas.tapir_source import (
     GENERATOR_SCRIPT_IDENTITY,
     PINNED_LICENSE_SHA256,
     SNAPSHOT_MAX_BYTES,
-    TAPIR_PACKAGED_METADATA_KEYS,
-    TapirSnapshotIdentity,
     TapirSnapshotMetadataError,
     TapirSourceError,
     assemble_tapir_document,
-    load_packaged_identity,
-    load_tapir_identity,
     parse_command_definitions,
     parse_common_schema_definitions,
-    require_packaged_provenance,
     serialize_tapir_snapshot,
     sha256_hex,
     snapshot_metadata,
@@ -580,45 +574,11 @@ def test_json_diagnostics_are_stable_without_parser_messages() -> None:
             assert parser_fragment not in code, code
 
 
-def test_snapshot_metadata_packaged_shape_matches_tracked_file_exactly() -> None:
-    packaged = snapshot_metadata(
-        provider_version="1.5.8",
-        package_path="archicad_mcp/schemas/tapir.json",
-        upstream_repository=UPSTREAM_REPOSITORY,
-        upstream_tag="1.5.8",
-        upstream_commit=UPSTREAM_COMMIT,
-        license_name="MIT",
-        input_hashes={
-            "command_definitions.js": (
-                "b88152c8276a0a913d8a8e9a33671348de13953dc2654e0e0e855ebac6e096e8"
-            ),
-            "common_schema_definitions.js": (
-                "2f003f9cbcb2fa5b177d74091f9578e16890498e4cbea28971d37801e876e2a0"
-            ),
-        },
-        generator=GENERATOR_SCRIPT_IDENTITY,
-    )
-    tracked = json.loads(Path(r"src/archicad_mcp/schemas/tapir.json").read_text(encoding="utf-8"))
-    assert list(packaged) == [
-        "format",
-        "provider",
-        "provider_version",
-        "package_path",
-        "upstream_repository",
-        "upstream_tag",
-        "upstream_commit",
-        "license",
-        "inputs",
-        "generator",
-    ]
-    assert packaged == tracked["_metadata"]
-    assert frozenset(packaged) == TAPIR_PACKAGED_METADATA_KEYS
-
-
 def test_metadata_validation_accepts_both_shapes_and_refuses_drift() -> None:
     packaged = snapshot_metadata(
         provider_version="1.5.8",
-        package_path="p.json",
+        package_path="archicad_mcp/schemas/tapir.json",
+        generator=GENERATOR_SCRIPT_IDENTITY,
         upstream_repository=UPSTREAM_REPOSITORY,
         upstream_tag="1.5.8",
         upstream_commit=UPSTREAM_COMMIT,
@@ -668,7 +628,8 @@ def test_metadata_field_faults_are_refused(
 ) -> None:
     base = snapshot_metadata(
         provider_version="1.5.8",
-        package_path="p.json",
+        package_path="archicad_mcp/schemas/tapir.json",
+        generator=GENERATOR_SCRIPT_IDENTITY,
         upstream_repository=UPSTREAM_REPOSITORY,
         upstream_tag="1.5.8",
         upstream_commit=UPSTREAM_COMMIT,
@@ -681,32 +642,6 @@ def test_metadata_field_faults_are_refused(
     with pytest.raises(TapirSnapshotMetadataError) as caught:
         validate_tapir_metadata({**base, **overrides})
     assert caught.value.code == expected_code
-
-
-def test_tracked_packaged_snapshot_loads_with_exact_identity() -> None:
-    payload = Path(r"src/archicad_mcp/schemas/tapir.json").read_bytes()
-    version, provenance, identity = load_tapir_identity(payload)
-    assert version == "1.5.8"
-    assert identity == TapirSnapshotIdentity(
-        version="1.5.8",
-        distribution="packaged",
-        package_path="archicad_mcp/schemas/tapir.json",
-        upstream_repository=UPSTREAM_REPOSITORY,
-        upstream_tag="1.5.8",
-        upstream_commit=UPSTREAM_COMMIT,
-        license_name="MIT",
-        source_sha256=sha256_hex(payload),
-        input_hashes={
-            "command_definitions.js": (
-                "b88152c8276a0a913d8a8e9a33671348de13953dc2654e0e0e855ebac6e096e8"
-            ),
-            "common_schema_definitions.js": (
-                "2f003f9cbcb2fa5b177d74091f9578e16890498e4cbea28971d37801e876e2a0"
-            ),
-        },
-    )
-    assert any(entry.startswith("distribution:packaged") for entry in provenance)
-    assert load_packaged_identity(payload)[0] == "1.5.8"
 
 
 def _runtime_document() -> tuple[bytes, bytes, dict[str, object]]:
@@ -924,32 +859,31 @@ def test_strict_reader_requires_canonical_bytes_and_exact_shape() -> None:
     assert source_error.value.code == "snapshot-size"
 
 
-def test_packaged_provenance_pins_fail_closed() -> None:
+def test_packaged_provenance_policy_fails_closed() -> None:
     base = snapshot_metadata(
-        provider_version="1.5.8",
+        provider_version="3.1.0",
         package_path="archicad_mcp/schemas/tapir.json",
         upstream_repository=UPSTREAM_REPOSITORY,
-        upstream_tag="1.5.8",
-        upstream_commit=UPSTREAM_COMMIT,
+        upstream_tag="3.1.0",
+        upstream_commit="f" * 40,
         license_name="MIT",
         input_hashes={
-            "command_definitions.js": (
-                "b88152c8276a0a913d8a8e9a33671348de13953dc2654e0e0e855ebac6e096e8"
-            ),
-            "common_schema_definitions.js": (
-                "2f003f9cbcb2fa5b177d74091f9578e16890498e4cbea28971d37801e876e2a0"
-            ),
+            "command_definitions.js": "a" * 64,
+            "common_schema_definitions.js": "b" * 64,
         },
         generator=GENERATOR_SCRIPT_IDENTITY,
     )
-    require_packaged_provenance(base)
+    validate_tapir_metadata(base)
     for overrides, expected_code in [
-        ({"upstream_commit": "f" * 40}, "unpinned_packaged_provenance"),
-        ({"provider_version": "1.5.9"}, "unpinned_packaged_provenance"),
-        ({"generator": GENERATOR_SCRIPT_IDENTITY + "/x"}, "unpinned_packaged_provenance"),
-        ({"license": "Apache-2.0"}, "unpinned_packaged_provenance"),
+        (
+            {"upstream_repository": "https://github.com/other/tapir"},
+            "invalid_tapir_upstream_repository",
+        ),
+        ({"provider_version": "3.1.1"}, "invalid_tapir_upstream_tag"),
+        ({"package_path": "p.json"}, "invalid_tapir_package_path"),
+        ({"generator": GENERATOR_SCRIPT_IDENTITY + "/x"}, "invalid_tapir_generator"),
+        ({"license": "Apache-2.0"}, "invalid_tapir_license"),
     ]:
-        drifted = {**base, **overrides}
         with pytest.raises(TapirSnapshotMetadataError) as caught:
-            require_packaged_provenance(drifted)
+            validate_tapir_metadata({**base, **overrides})
         assert caught.value.code == expected_code

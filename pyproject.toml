@@ -4,6 +4,7 @@ dynamic = ["version"]
 description = "MCP server for Archicad automation via Archicad's built-in JSON API, with Tapir add-on support"
 readme = "README.md"
 license = "MIT"
+license-files = ["LICENSE", "LICENSE.tapir"]
 authors = [{ name = "Botond Ormandi" }]
 requires-python = ">=3.11"
 keywords = ["archicad", "tapir", "bim", "aec", "cad", "mcp", "model-context-protocol", "automation"]

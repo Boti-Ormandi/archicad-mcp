@@ -208,10 +208,7 @@ def test_read_cached_snapshot_validates_and_reports_corruption(
     broken = cs.read_cached_snapshot()
     assert broken.cached is None and broken.error_code is not None
 
-    packaged_metadata = json.loads(payload.decode("utf-8"))
-    del packaged_metadata["_metadata"]["distribution"]
-    del packaged_metadata["_metadata"]["observed_assets"]
-    packaged_bytes = serialize_tapir_snapshot(packaged_metadata)
+    packaged_bytes = (Path(archicad_mcp.__file__).parent / "schemas" / "tapir.json").read_bytes()
     cs.atomically_replace(cs.snapshot_path(), packaged_bytes)
     wrong_distribution = cs.read_cached_snapshot()
     assert wrong_distribution.cached is None

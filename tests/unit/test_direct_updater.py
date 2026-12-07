@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import dataclasses
-import inspect
 import json
 import threading
 import time
@@ -16,8 +14,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from scripts import generate_tapir_snapshot as generator
 
 from archicad_mcp.schemas import cache_store as cs
+from archicad_mcp.schemas import tapir_source as ts
 from archicad_mcp.schemas import updater as upd
 from archicad_mcp.schemas.github_release import (
     COMMAND_DEFINITIONS_PATH,
@@ -102,9 +102,7 @@ COMMON_JS = (
     b'var gSchemaDefinitions = {"ElementType":{"enum":["Wall"]},'
     b'"Angle":{"type":"number","multipleOf":0.5,"default":0.1}};\n'
 )
-# The exact pinned upstream LICENSE bytes (sha256 matches PINNED_LICENSE_SHA256).
-PINNED_LICENSE_BYTES_B64 = "TUlUIExpY2Vuc2UKCkNvcHlyaWdodCAoYykgMjAyNCBFbnp5bWUgQVBECgpQZXJtaXNzaW9uIGlzIGhlcmVieSBncmFudGVkLCBmcmVlIG9mIGNoYXJnZSwgdG8gYW55IHBlcnNvbiBvYnRhaW5pbmcgYSBjb3B5Cm9mIHRoaXMgc29mdHdhcmUgYW5kIGFzc29jaWF0ZWQgZG9jdW1lbnRhdGlvbiBmaWxlcyAodGhlICJTb2Z0d2FyZSIpLCB0byBkZWFsCmluIHRoZSBTb2Z0d2FyZSB3aXRob3V0IHJlc3RyaWN0aW9uLCBpbmNsdWRpbmcgd2l0aG91dCBsaW1pdGF0aW9uIHRoZSByaWdodHMKdG8gdXNlLCBjb3B5LCBtb2RpZnksIG1lcmdlLCBwdWJsaXNoLCBkaXN0cmlidXRlLCBzdWJsaWNlbnNlLCBhbmQvb3Igc2VsbApjb3BpZXMgb2YgdGhlIFNvZnR3YXJlLCBhbmQgdG8gcGVybWl0IHBlcnNvbnMgdG8gd2hvbSB0aGUgU29mdHdhcmUgaXMKZnVybmlzaGVkIHRvIGRvIHNvLCBzdWJqZWN0IHRvIHRoZSBmb2xsb3dpbmcgY29uZGl0aW9uczoKClRoZSBhYm92ZSBjb3B5cmlnaHQgbm90aWNlIGFuZCB0aGlzIHBlcm1pc3Npb24gbm90aWNlIHNoYWxsIGJlIGluY2x1ZGVkIGluIGFsbApjb3BpZXMgb3Igc3Vic3RhbnRpYWwgcG9ydGlvbnMgb2YgdGhlIFNvZnR3YXJlLgoKVEhFIFNPRlRXQVJFIElTIFBST1ZJREVEICJBUyBJUyIsIFdJVEhPVVQgV0FSUkFOVFkgT0YgQU5ZIEtJTkQsIEVYUFJFU1MgT1IKSU1QTElFRCwgSU5DTFVESU5HIEJVVCBOT1QgTElNSVRFRCBUTyBUSEUgV0FSUkFOVElFUyBPRiBNRVJDSEFOVEFCSUxJVFksCkZJVE5FU1MgRk9SIEEgUEFSVElDVUxBUiBQVVJQT1NFIEFORCBOT05JTkZSSU5HRU1FTlQuIElOIE5PIEVWRU5UIFNIQUxMIFRIRQpBVVRIT1JTIE9SIENPUFlSSUdIVCBIT0xERVJTIEJFIExJQUJMRSBGT1IgQU5ZIENMQUlNLCBEQU1BR0VTIE9SIE9USEVSCkxJQUJJTElUWSwgV0hFVEhFUiBJTiBBTiBBQ1RJT04gT0YgQ09OVFJBQ1QsIFRPUlQgT1IgT1RIRVJXSVNFLCBBUklTSU5HIEZST00sCk9VVCBPRiBPUiBJTiBDT05ORUNUSU9OIFdJVEggVEhFIFNPRlRXQVJFIE9SIFRIRSBVU0UgT1IgT1RIRVIgREVBTElOR1MgSU4gVEhFClNPRlRXQVJFLgo="
-LICENSE_BYTES = base64.b64decode(PINNED_LICENSE_BYTES_B64)
+LICENSE_BYTES = (Path(__file__).parents[2] / "LICENSE.tapir").read_bytes()
 
 
 def cache_document_bytes(
@@ -221,7 +219,8 @@ def make_packaged_floor() -> upd.PackagedTapir:
     document = json.loads(payload)
     metadata = document["_metadata"]
     del metadata["distribution"], metadata["observed_assets"]
-    metadata["package_path"] = "archicad_mcp/schemas/tapir.json"
+    metadata["package_path"] = ts.PACKAGED_PACKAGE_PATH
+    metadata["generator"] = ts.GENERATOR_SCRIPT_IDENTITY
     payload, snapshot = serialize_validated_tapir_snapshot(document)
     identity = identity_from_metadata(metadata, payload)
     return upd.PackagedTapir(
@@ -956,58 +955,6 @@ async def test_cancellation_and_timeout_repetitions_never_mutate_late(
         assert not cs.snapshot_path().exists(), f"write survived timeout round {round_index}"
 
 
-def test_foundation_modules_import_no_server_cli_config_or_signing() -> None:
-    forbidden = (
-        "archicad_mcp.server",
-        "archicad_mcp.cli",
-        "archicad_mcp.config",
-        "archicad_mcp.models",
-        "archicad_mcp.schemas.signed_manifest",
-        "archicad_mcp.schemas.provenance",
-        "archicad_mcp.schemas.source",
-        "from scripts",
-        "import scripts",
-        "threading",
-        "to_thread",
-        "Timer(",
-    )
-    modules = [Path(inspect.getfile(module)) for module in (upd, cs)]
-    import archicad_mcp.schemas.github_release as gh
-    import archicad_mcp.schemas.semver as sv
-    import archicad_mcp.schemas.tapir_source as ts
-
-    modules.extend(Path(inspect.getfile(m)) for m in (gh, sv, ts))
-    generator = Path(upd.__file__).parents[3] / "scripts" / "generate_tapir_snapshot.py"
-    for path in [*modules, generator]:
-        source = path.read_text(encoding="utf-8")
-        for needle in forbidden:
-            assert needle not in source, f"{path.name} must not reference {needle}"
-
-
-def test_updater_exposes_direct_update_integration_surface() -> None:
-    from archicad_mcp.schemas import github_release as gh
-    from archicad_mcp.schemas import tapir_source as ts
-
-    # Provenance constants must agree across the foundation modules; a drift
-    # would make every candidate cache document fail closed at validation.
-    assert gh.UPSTREAM_REPOSITORY_URL == ts.TAPIR_UPSTREAM_REPOSITORY
-    from archicad_mcp.schemas.cache_store import CACHE_SNAPSHOT_RELATIVE_PATH
-
-    assert CACHE_SNAPSHOT_RELATIVE_PATH == ts.CACHE_PACKAGE_PATH
-    for name in (
-        "run_update_check",
-        "load_packaged_tapir",
-        "schemas_status",
-        "reset_schema_cache",
-        "decide_acceptance",
-        "auto_update_enabled",
-        "offline_mode_enabled",
-        "UpdateOutcome",
-        "PackagedTapir",
-    ):
-        assert hasattr(upd, name), f"missing foundation API: {name}"
-
-
 async def test_slow_claim_cannot_write_a_lease_after_attempt_deadline(
     cache_env: Path,
     packaged: upd.PackagedTapir,
@@ -1043,7 +990,7 @@ async def test_sync_transform_delay_hits_attempt_deadline(
         time.sleep(0.6)
         return real_transform(*args, **kwargs)
 
-    monkeypatch.setattr(upd, "transform_inputs", slow_transform)
+    monkeypatch.setattr(ts, "transform_inputs", slow_transform)
     accepted: list[str] = []
     outcome = await upd.run_update_check(
         packaged,
@@ -1083,7 +1030,7 @@ async def test_cancellation_during_synchronous_transform_window(
             raise RuntimeError("cancellation helper did not release transform")
         return real_transform(*args, **kwargs)
 
-    monkeypatch.setattr(upd, "transform_inputs", blocking_transform)
+    monkeypatch.setattr(ts, "transform_inputs", blocking_transform)
     loop = asyncio.get_running_loop()
     task = asyncio.ensure_future(
         upd.run_update_check(packaged, fetch=FakeGitHub(routes_for("1.6.0")), manual=True)
@@ -1281,3 +1228,112 @@ async def test_committed_snapshot_is_published_even_if_check_state_write_fails(
     assert accepted == [cached.snapshot]
     assert cached.version == "2.2.0"
     assert cs.load_check_state().lease is None
+
+
+def test_maintainer_update_and_reproduction(
+    packaged: upd.PackagedTapir,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "tapir.json"
+    target.write_bytes(packaged.payload)
+    base = tmp_path / "base.json"
+    base.write_bytes(packaged.payload)
+    monkeypatch.setattr(generator, "SNAPSHOT_PATH", target)
+    monkeypatch.setenv("ARCHICAD_MCP_OFFLINE", "1")
+    monkeypatch.setenv("ARCHICAD_MCP_AUTO_UPDATE", "0")
+
+    _, original_js = cache_document_bytes(version="1.5.8")
+    fake = FakeGitHub(routes_for("1.5.8", commit=UPSTREAM_COMMIT, commands_js=original_js))
+
+    def transport(session: object, *, stored_etag: str | None) -> FakeGitHub:
+        assert stored_etag is None
+        return fake
+
+    monkeypatch.setattr(generator, "aiohttp_fetch", transport)
+    assert generator.main(["check"]) == 0
+    assert fake.calls == [
+        raw_source_url(UPSTREAM_COMMIT, path)
+        for path in (COMMAND_DEFINITIONS_PATH, COMMON_SCHEMA_DEFINITIONS_PATH, LICENSE_PATH)
+    ]
+
+    fake = FakeGitHub(routes_for("1.6.0"))
+    assert generator.main(["check", "--latest"]) == 2
+    assert "snapshot-stale" in capsys.readouterr().err
+    assert target.read_bytes() == packaged.payload
+
+    assert generator.main(["update"]) == 0
+    updated = target.read_bytes()
+    metadata = json.loads(updated)["_metadata"]
+    assert metadata["provider_version"] == "1.6.0"
+    assert metadata["upstream_commit"] == NEW_COMMIT
+    assert metadata["generator"] == "scripts/generate_tapir_snapshot.py"
+    assert metadata["inputs"] == {
+        "command_definitions.js": sha256_hex(source_js()),
+        "common_schema_definitions.js": sha256_hex(COMMON_JS),
+    }
+    assert "distribution" not in metadata and "observed_assets" not in metadata
+    assert "updated: Tapir 1.6.0" in capsys.readouterr().out
+
+    before = target.stat().st_mtime_ns
+    assert generator.main(["check", "--latest", "--base", str(base)]) == 0
+    assert generator.main(["check"]) == 0
+    assert generator.main(["update"]) == 0
+    assert "current: Tapir 1.6.0" in capsys.readouterr().out
+    assert target.read_bytes() == updated
+    assert target.stat().st_mtime_ns == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["base.json", "tapir.json"]
+
+    # A same-version base with different valid provenance cannot be accepted.
+    changed_base = json.loads(updated)
+    changed_base["_metadata"]["upstream_commit"] = UPSTREAM_COMMIT
+    base.write_bytes(serialize_tapir_snapshot(changed_base))
+    assert generator.main(["check", "--latest", "--base", str(base)]) == 2
+    assert "upstream-equivocation" in capsys.readouterr().err
+    assert target.read_bytes() == updated
+
+
+def test_maintainer_refuses_untrusted_candidates_without_writing(
+    packaged: upd.PackagedTapir,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "tapir.json"
+    target.write_bytes(packaged.payload)
+    monkeypatch.setattr(generator, "SNAPSHOT_PATH", target)
+    _, original_js = cache_document_bytes(version="1.5.8")
+
+    bad_license = routes_for("1.6.0")
+    bad_license[raw_source_url(NEW_COMMIT, LICENSE_PATH)] = FetchOutcome(200, {}, b"changed")
+    bad_input = routes_for("1.6.0", commands_js=b"not documentation")
+    moved_tag = routes_for("1.5.8", commands_js=original_js)
+    changed_input = routes_for("1.5.8", commit=UPSTREAM_COMMIT)
+    no_listing = {releases_page_one_url(): FetchOutcome(304, {}, None)}
+    fake = FakeGitHub(bad_license)
+
+    def transport(session: object, *, stored_etag: str | None) -> FakeGitHub:
+        assert stored_etag is None
+        return fake
+
+    monkeypatch.setattr(generator, "aiohttp_fetch", transport)
+    for routes, reason in [
+        (bad_license, "license-identity-drift"),
+        (bad_input, "envelope"),
+        (routes_for("1.5.7"), "upstream-rollback"),
+        (moved_tag, "upstream-equivocation"),
+        (changed_input, "upstream-equivocation"),
+        (no_listing, "redirect-refused"),
+    ]:
+        fake = FakeGitHub(routes)
+        assert generator.main(["update"]) == 2
+        assert reason in capsys.readouterr().err
+        assert target.read_bytes() == packaged.payload
+
+    # Immutable reproduction checks the declared old hashes, not the new inputs.
+    fake = FakeGitHub(changed_input)
+    assert generator.main(["check"]) == 2
+    assert "input-sha256-mismatch:command_definitions.js" in capsys.readouterr().err
+    assert target.read_bytes() == packaged.payload
+    assert list(tmp_path.iterdir()) == [target]

@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Final, NoReturn, cast
 from urllib.parse import parse_qsl, quote, urlsplit
 
+import aiohttp
+
 from archicad_mcp.schemas.semver import compare_semver, is_stable_release_version
 
 GITHUB_OWNER: Final[str] = "ENZYME-APD"
@@ -151,6 +153,52 @@ def git_ref_url(tag: str) -> str:
 
 def git_tag_url(sha: str) -> str:
     return f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPOSITORY}/git/tags/{sha}"
+
+
+def aiohttp_fetch(
+    session: aiohttp.ClientSession,
+    *,
+    stored_etag: str | None,
+) -> FetchFn:
+    """Build the bounded no-redirect transport for one acquisition attempt."""
+
+    async def fetch(url: str, maximum: int) -> FetchOutcome:
+        conditional = url == releases_page_one_url()
+        headers = (
+            github_request_headers(stored_etag) if conditional else minimal_request_headers(url)
+        )
+        timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
+        try:
+            async with session.get(
+                url, headers=headers, timeout=timeout, allow_redirects=False
+            ) as response:
+                status = response.status
+                response_headers = {
+                    str(key): str(value)
+                    for key, value in response.headers.items()
+                    if key.lower() in {"etag", "link"}
+                }
+                raw_length = response.headers.get("Content-Length")
+                if raw_length is not None and (
+                    not raw_length.isascii() or not raw_length.isdigit()
+                ):
+                    raise GitHubReleaseError("response-size")
+                if raw_length is not None and int(raw_length) > maximum:
+                    raise GitHubReleaseError("response-size")
+                if status == 304:
+                    return FetchOutcome(status=status, headers=response_headers, body=None)
+                captured = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    captured.extend(chunk)
+                    if len(captured) > maximum:
+                        raise GitHubReleaseError("response-size")
+                return FetchOutcome(status=status, headers=response_headers, body=bytes(captured))
+        except TimeoutError as exc:
+            raise GitHubReleaseError("network-timeout") from exc
+        except aiohttp.ClientError as exc:
+            raise GitHubReleaseError("network-client") from exc
+
+    return fetch
 
 
 def _header(outcome_headers: Mapping[str, str], name: str) -> str | None:
@@ -495,6 +543,7 @@ __all__ = [
     "ReleaseCandidate",
     "TapirReleaseAcquisition",
     "acquire_latest_stable_release",
+    "aiohttp_fetch",
     "fetch_release_inputs",
     "git_ref_url",
     "git_tag_url",
