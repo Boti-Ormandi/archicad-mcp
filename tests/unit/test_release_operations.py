@@ -26,6 +26,7 @@ from scripts.release_operations import (
     reconcile_package_index,
     reuse_run_artifact,
     transact_github_release,
+    verify_master_ci,
     verify_remote_source,
 )
 
@@ -42,6 +43,8 @@ _SDIST = "archicad_mcp-1.2.3.tar.gz"
 
 @dataclass
 class FakeApiState:
+    ci_runs: list[dict[str, object]] = field(default_factory=list)
+    ci_jobs: list[dict[str, object]] = field(default_factory=list)
     artifact_records: list[dict[str, object]] = field(default_factory=list)
     artifact_zip: bytes = b""
     index_sequences: list[list[dict[str, object]]] = field(default_factory=lambda: [[]])
@@ -113,6 +116,28 @@ class FakeApiHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = self._record()
         state = self.server.state
+        if parsed.path.endswith("/actions/workflows/ci.yml/runs"):
+            if urllib.parse.parse_qs(parsed.query) != {
+                "event": ["push"],
+                "branch": ["master"],
+                "head_sha": [_HEAD_SHA],
+                "per_page": ["100"],
+            }:
+                self._respond_json(400, {"message": "unexpected CI filters"})
+            elif "ci-unavailable" in state.faults:
+                self._respond_json(503, {"message": "unavailable"})
+            else:
+                self._respond_json(
+                    200,
+                    {
+                        "total_count": len(state.ci_runs) + int("ci-truncated" in state.faults),
+                        "workflow_runs": state.ci_runs,
+                    },
+                )
+            return
+        if parsed.path.endswith(f"/actions/runs/{_RUN_ID}/attempts/2/jobs"):
+            self._respond_json(200, {"total_count": len(state.ci_jobs), "jobs": state.ci_jobs})
+            return
         if parsed.path.endswith(f"/actions/runs/{_RUN_ID}/artifacts"):
             self._respond_json(
                 200,
@@ -300,6 +325,105 @@ def _artifact_record(payload: bytes, *, artifact_id: int = 7) -> dict[str, objec
 
 def _read_output(path: Path) -> dict[str, str]:
     return dict(line.split("=", maxsplit=1) for line in path.read_text().splitlines())
+
+
+def _ci_evidence(state: FakeApiState) -> None:
+    state.ci_runs = [
+        {
+            "id": _RUN_ID,
+            "run_attempt": 2,
+            "path": ".github/workflows/ci.yml",
+            "event": "push",
+            "head_branch": "master",
+            "head_sha": _HEAD_SHA,
+            "repository": {"full_name": _REPOSITORY},
+            "head_repository": {"full_name": _REPOSITORY},
+            "status": "completed",
+            "conclusion": "success",
+        }
+    ]
+    state.ci_jobs = [
+        {
+            "name": name,
+            "head_sha": _HEAD_SHA,
+            "head_branch": "master",
+            "run_id": _RUN_ID,
+            "run_attempt": 2,
+            "status": "completed",
+            "conclusion": "success",
+        }
+        for name in (
+            "quality",
+            "Native state transactions (ubuntu-latest)",
+            "Native state transactions (macos-latest)",
+            "artifact-smoke",
+        )
+    ]
+
+
+def test_production_accepts_exact_successful_master_ci(fake_api: RunningFakeApi) -> None:
+    _ci_evidence(fake_api.state)
+    assert verify_master_ci(
+        _client(), api_base=fake_api.base_url, repository=_REPOSITORY, source_sha=_HEAD_SHA
+    ) == (_RUN_ID, 2)
+    assert len(fake_api.state.requests) == 2
+    assert all(method == "GET" for method, _, _ in fake_api.state.requests)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "failed-run",
+        "wrong-sha",
+        "wrong-event",
+        "wrong-branch",
+        "wrong-workflow",
+        "wrong-repository",
+        "missing-job",
+        "failed-job",
+        "skipped-job",
+        "neutral-job",
+        "stale-attempt",
+        "duplicate-job",
+        "ci-truncated",
+        "ci-unavailable",
+    ],
+)
+def test_production_rejects_unproven_master_ci(fake_api: RunningFakeApi, fault: str) -> None:
+    state = fake_api.state
+    _ci_evidence(state)
+    if fault == "missing":
+        state.ci_runs.clear()
+    elif fault == "failed-run":
+        state.ci_runs[0]["conclusion"] = "failure"
+    elif fault == "wrong-sha":
+        state.ci_runs[0]["head_sha"] = "b" * 40
+    elif fault == "wrong-event":
+        state.ci_runs[0]["event"] = "pull_request"
+    elif fault == "wrong-branch":
+        state.ci_runs[0]["head_branch"] = "topic"
+    elif fault == "wrong-workflow":
+        state.ci_runs[0]["path"] = ".github/workflows/other.yml"
+    elif fault == "wrong-repository":
+        state.ci_runs[0]["head_repository"] = {"full_name": "other/repo"}
+    elif fault == "missing-job":
+        state.ci_jobs.pop()
+    elif fault == "stale-attempt":
+        state.ci_jobs[-1]["run_attempt"] = 1
+    elif fault == "duplicate-job":
+        state.ci_jobs.append(state.ci_jobs[0].copy())
+    elif fault.endswith("-job"):
+        state.ci_jobs[-1]["conclusion"] = fault.removesuffix("-job").replace("failed", "failure")
+    else:
+        state.faults.add(fault)
+
+    with pytest.raises(ReleaseOperationError):
+        verify_master_ci(
+            _client(), api_base=fake_api.base_url, repository=_REPOSITORY, source_sha=_HEAD_SHA
+        )
+    assert all(method == "GET" for method, _, _ in state.requests)
+    assert not state.mutations
 
 
 def test_initial_run_without_artifact_selects_one_build(

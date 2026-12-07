@@ -189,8 +189,18 @@ jobs:
             --dist-dir dist \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Quality for a new build
-        if: steps.existing.outputs.found != 'true'
+      - name: Require exact-source successful master CI for a new production build
+        if: steps.existing.outputs.found != 'true' && steps.source.outputs.release_kind == 'production'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+        run: |
+          python scripts/release_operations.py verify-ci \
+            --repository "$GITHUB_REPOSITORY" \
+            --source-sha "$SOURCE_SHA"
+
+      - name: Quality for a new TestPyPI build
+        if: steps.existing.outputs.found != 'true' && steps.source.outputs.release_kind == 'testpypi'
         shell: bash
         env:
           ARCHICAD_MCP_OFFLINE: "1"

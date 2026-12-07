@@ -344,6 +344,96 @@ def _field(record: Mapping[str, object], name: str, expected_type: type[Any], so
     return value
 
 
+def verify_master_ci(
+    client: ApiClient,
+    *,
+    api_base: str,
+    repository: str,
+    source_sha: str,
+) -> tuple[int, int]:
+    """Require a complete successful CI push attempt for the exact release commit."""
+    _require_sha(source_sha, "release source SHA")
+    query = urllib.parse.urlencode(
+        {"event": "push", "branch": "master", "head_sha": source_sha, "per_page": 100}
+    )
+    _, payload = client.json(
+        "GET",
+        _github_api_url(api_base, repository, f"actions/workflows/ci.yml/runs?{query}"),
+        expected={200},
+        retry_safe=True,
+    )
+    root = _json_object(payload, "CI runs response")
+    runs = _json_list(root.get("workflow_runs"), "CI runs response.workflow_runs")
+    if _field(root, "total_count", int, "CI runs response") != len(runs):
+        _fail("CI runs response is incomplete")
+    successful: list[tuple[int, int]] = []
+    for item in runs:
+        run = _json_object(item, "CI run")
+        if (
+            run.get("path") != ".github/workflows/ci.yml"
+            or run.get("event") != "push"
+            or run.get("head_branch") != "master"
+            or run.get("head_sha") != source_sha
+            or _json_object(run.get("repository"), "CI run repository").get("full_name")
+            != repository
+            or _json_object(run.get("head_repository"), "CI run head repository").get("full_name")
+            != repository
+        ):
+            _fail("CI run does not match the exact repository, workflow, event, branch and SHA")
+        run_id = _field(run, "id", int, "CI run")
+        attempt = _field(run, "run_attempt", int, "CI run")
+        if run_id < 1 or attempt < 1:
+            _fail("CI run has an invalid ID or attempt")
+        if run.get("status") == "completed" and run.get("conclusion") == "success":
+            successful.append((run_id, attempt))
+    if not successful:
+        _fail(f"no successful master CI push run for {source_sha}")
+
+    required = {
+        "quality",
+        "Native state transactions (ubuntu-latest)",
+        "Native state transactions (macos-latest)",
+        "artifact-smoke",
+    }
+    run_id, attempt = max(successful)
+    _, payload = client.json(
+        "GET",
+        _github_api_url(
+            api_base,
+            repository,
+            f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+        ),
+        expected={200},
+        retry_safe=True,
+    )
+    root = _json_object(payload, "CI jobs response")
+    jobs = _json_list(root.get("jobs"), "CI jobs response.jobs")
+    if _field(root, "total_count", int, "CI jobs response") != len(jobs):
+        _fail("CI jobs response is incomplete")
+    passed: set[str] = set()
+    for item in jobs:
+        job = _json_object(item, "CI job")
+        name = _field(job, "name", str, "CI job")
+        if (
+            job.get("head_sha") != source_sha
+            or job.get("head_branch") != "master"
+            or _field(job, "run_id", int, "CI job") != run_id
+            or _field(job, "run_attempt", int, "CI job") != attempt
+        ):
+            _fail("CI job does not belong to the exact run attempt and source")
+        if name in required:
+            if (
+                name in passed
+                or job.get("status") != "completed"
+                or job.get("conclusion") != "success"
+            ):
+                _fail(f"required CI job did not succeed unambiguously: {name}")
+            passed.add(name)
+    if passed != required:
+        _fail("required CI jobs missing from this attempt: " + ", ".join(sorted(required - passed)))
+    return run_id, attempt
+
+
 def _write_outputs(path: Path, values: Mapping[str, str]) -> None:
     with path.open("a", encoding="utf-8", newline="\n") as stream:
         for key, value in values.items():
@@ -1500,6 +1590,10 @@ def _build_parser() -> argparse.ArgumentParser:
     source.add_argument("--base-branch", default="master")
     source.add_argument("--github-output", type=Path)
 
+    ci = subparsers.add_parser("verify-ci")
+    ci.add_argument("--repository", required=True)
+    ci.add_argument("--source-sha", required=True)
+
     artifact = subparsers.add_parser("reuse-run-artifact")
     artifact.add_argument("--repository", required=True)
     artifact.add_argument("--run-id", required=True, type=int)
@@ -1563,6 +1657,17 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(
                 f"verified remote tag {args.tag} at {remote_source.tag_object_sha} "
                 f"peeling to {remote_source.source_sha} on origin/master\n"
+            )
+        elif args.command == "verify-ci":
+            token = _required_token() if os.environ.get("GITHUB_TOKEN") else None
+            run_id, attempt = verify_master_ci(
+                ApiClient(token=token),
+                api_base="https://api.github.com",
+                repository=args.repository,
+                source_sha=args.source_sha,
+            )
+            sys.stdout.write(
+                f"verified master CI push run {run_id}, attempt {attempt}, for {args.source_sha}\n"
             )
         elif args.command == "reuse-run-artifact":
             reused = reuse_run_artifact(
