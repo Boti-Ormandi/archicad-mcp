@@ -4,18 +4,15 @@ from __future__ import annotations
 
 import importlib
 import json
-import logging
-import sys
 from pathlib import Path
 
 import aiohttp
 import pytest
 
-import archicad_mcp.schemas.cache as schema_cache_module
 from archicad_mcp import __version__, cli
 from archicad_mcp.core.manager import ConnectionManager
-from archicad_mcp.schemas import SchemaCache
 from archicad_mcp.schemas import cache_store as cs
+from archicad_mcp.schemas import registry
 from archicad_mcp.schemas.cache_store import atomically_replace
 from tests.unit.test_direct_updater import cache_document_bytes
 
@@ -76,6 +73,7 @@ def test_doctor_reports_no_archicad_and_corrupt_cache(
     payload = json.loads(output)
     assert payload["status"] == "warning"
     assert {check["code"] for check in payload["checks"]} >= {
+        "SCHEMA_READ_OK",
         "SCHEMA_CACHE_ERROR",
         "ARCHICAD_NOT_FOUND",
     }
@@ -267,7 +265,7 @@ def test_doctor_json_does_not_expose_import_or_schema_exception_text(
     def fail_import(_: str) -> object:
         raise ImportError(secret)
 
-    def fail_schema(_: object) -> None:
+    def fail_schema() -> None:
         raise OSError(secret)
 
     async def no_archicad() -> dict[str, object]:
@@ -281,7 +279,7 @@ def test_doctor_json_does_not_expose_import_or_schema_exception_text(
         }
 
     monkeypatch.setattr(importlib, "import_module", fail_import)
-    monkeypatch.setattr(SchemaCache, "load_embedded", fail_schema)
+    monkeypatch.setattr(cli, "load_packaged_native", fail_schema)
     monkeypatch.setattr(cli, "_discover_local_archicad", no_archicad)
 
     assert cli.main(["doctor", "--json"]) == 1
@@ -295,51 +293,23 @@ def test_doctor_json_does_not_expose_import_or_schema_exception_text(
     assert "OSError" in payload["checks"][1]["message"]
 
 
-def test_doctor_missing_embedded_schema_warnings_do_not_expose_paths(
+def test_doctor_rejects_malformed_packaged_native_schema(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    schema_dir = Path(schema_cache_module.__file__).resolve().parent
-    tapir_path = schema_dir / "tapir.json"
-    builtin_path = schema_dir / "builtin.json"
-    original_exists = Path.exists
+    (tmp_path / "builtin.json").write_bytes(
+        b'{"commands":{"A":{"returns":{"$ref":"#/$defs/Missing"}}},"$defs":{}}'
+    )
+    monkeypatch.setattr(registry, "files", lambda _: tmp_path)
 
-    def hide_embedded_schemas(path: Path) -> bool:
-        if path.name in {"tapir.json", "builtin.json"}:
-            return False
-        return original_exists(path)
-
-    async def no_archicad() -> dict[str, object]:
-        return {
-            "status": "warning",
-            "code": "ARCHICAD_NOT_FOUND",
-            "message": "No Archicad found for test.",
-            "ports": [],
-            "tapir_ports": [],
-            "native_only_ports": [],
-        }
-
-    monkeypatch.setattr(Path, "exists", hide_embedded_schemas)
-    monkeypatch.setattr(cli, "_discover_local_archicad", no_archicad)
-
-    logger = schema_cache_module.logger
-    original_level = logger.level
-    handler = logging.StreamHandler(sys.stderr)
-    logger.addHandler(handler)
-    logger.setLevel(logging.WARNING)
-    try:
-        assert cli.main(["doctor", "--json"]) == 1
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(original_level)
+    assert cli.main(["doctor", "--json"]) == 1
 
     captured = capsys.readouterr()
-    for output in (captured.out, captured.err):
-        assert str(schema_dir) not in output
-        assert str(tapir_path) not in output
-        assert str(builtin_path) not in output
-    assert "Embedded Tapir schema is missing" in captured.err
-    assert "Embedded builtin schema is missing" in captured.err
+    payload = json.loads(captured.out)
+    assert payload["checks"][1]["code"] == "SCHEMA_READ_ERROR"
+    assert "SchemaRegistryError" in payload["checks"][1]["message"]
+    assert str(tmp_path) not in captured.out + captured.err
 
 
 async def test_discovery_error_does_not_expose_exception_text(

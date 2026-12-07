@@ -6,7 +6,6 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from importlib.resources import files
 from typing import Any, TypeAlias, TypedDict, cast
 
 import aiohttp
@@ -30,7 +29,7 @@ from archicad_mcp.schemas.registry import (
     CapabilityView,
     ProviderSnapshot,
     ViewStatus,
-    load_provider_snapshot,
+    load_packaged_native,
 )
 from archicad_mcp.schemas.semver import compare_semver
 from archicad_mcp.schemas.updater import (
@@ -60,7 +59,6 @@ class ServerState(TypedDict):
 Ctx: TypeAlias = Context[ServerState, Any]
 
 
-_NATIVE_PROVIDER_VERSION = "2.0.0"
 _PACKAGED_TARGET_IDENTITY = "schema-bundle:native:2.0.0"
 
 EXECUTE_SCRIPT_DESCRIPTION = (
@@ -72,17 +70,6 @@ EXECUTE_SCRIPT_DESCRIPTION = (
     "system changes. The default timeout is 300 seconds; null disables it. Timeout or cancellation "
     "stops the worker but cannot undo completed effects or guarantee that spawned processes stop."
 )
-
-
-def _load_native_snapshot() -> ProviderSnapshot:
-    schema_package = files("archicad_mcp.schemas")
-    return load_provider_snapshot(
-        schema_package.joinpath("builtin.json").read_bytes(),
-        provider="native",
-        provider_version=_NATIVE_PROVIDER_VERSION,
-        distribution="packaged builtin.json",
-        provenance=("package:archicad_mcp.schemas/builtin.json",),
-    )
 
 
 def select_active_tapir_snapshot(packaged: PackagedTapir) -> tuple[ProviderSnapshot, str | None]:
@@ -210,26 +197,6 @@ class SchemaCoordinator:
         self._close_task: asyncio.Task[None] | None = None
         self._closing = False
         self._closed = False
-
-    @property
-    def view(self) -> CapabilityView:
-        """Return the current complete projected view."""
-        return self._view
-
-    @property
-    def native_snapshot(self) -> ProviderSnapshot:
-        """Return the retained native provider snapshot."""
-        return self._native_snapshot
-
-    @property
-    def tapir_snapshot(self) -> ProviderSnapshot:
-        """Return the retained Tapir provider snapshot, including when hidden."""
-        return self._tapir_snapshot
-
-    @property
-    def update_task(self) -> asyncio.Task[None] | None:
-        """Return the scheduled lifespan update task, if any."""
-        return self._update_task
 
     async def refresh(self) -> list[ArchicadInstance]:
         """Refresh connections and publish a complete view before returning instances."""
@@ -410,7 +377,7 @@ async def lifespan(_: MCPServer[ServerState]) -> AsyncIterator[ServerState]:
 
         await manager.scan_and_connect()
         packaged = load_packaged_tapir()
-        native_snapshot = _load_native_snapshot()
+        native_snapshot = load_packaged_native()
         tapir_snapshot, cache_error = select_active_tapir_snapshot(packaged)
         if cache_error is not None:
             logger.warning(

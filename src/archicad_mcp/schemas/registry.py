@@ -9,6 +9,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from importlib.resources import files
 from types import MappingProxyType
 from typing import Any, Final, Literal, NoReturn, TypeAlias, cast
 
@@ -112,7 +113,6 @@ class ProviderSnapshot:
     revision: str
     command_count: int
     definition_count: int
-    _source_presentation: bytes = field(repr=False, compare=False)
     _records: tuple[_CapabilityRecord, ...] = field(repr=False, compare=False)
     _factory_marker: object = field(repr=False, compare=False)
 
@@ -131,7 +131,6 @@ class ProviderSnapshot:
         revision: str,
         command_count: int,
         definition_count: int,
-        source_presentation: bytes,
         records: tuple[_CapabilityRecord, ...],
     ) -> ProviderSnapshot:
         snapshot = object.__new__(cls)
@@ -143,19 +142,9 @@ class ProviderSnapshot:
         object.__setattr__(snapshot, "revision", revision)
         object.__setattr__(snapshot, "command_count", command_count)
         object.__setattr__(snapshot, "definition_count", definition_count)
-        object.__setattr__(snapshot, "_source_presentation", source_presentation)
         object.__setattr__(snapshot, "_records", records)
         object.__setattr__(snapshot, "_factory_marker", _PROVIDER_SNAPSHOT_MARKER)
         return snapshot
-
-    @property
-    def capability_ids(self) -> tuple[str, ...]:
-        """Return stable capability IDs in deterministic order."""
-        return tuple(record.capability_id for record in self._records)
-
-    def source_data(self) -> dict[str, Any]:
-        """Return a fresh JSON-safe copy of the complete accepted provider data."""
-        return _decode_object(self._source_presentation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,6 +369,16 @@ def _validate_snapshot_for_view(snapshot: object, *, expected_provider: Provider
             raise SchemaRegistryError("invalid_provider_snapshot")
 
 
+def load_packaged_native() -> ProviderSnapshot:
+    return load_provider_snapshot(
+        files("archicad_mcp.schemas").joinpath("builtin.json").read_bytes(),
+        provider="native",
+        provider_version="2.0.0",
+        distribution="packaged builtin.json",
+        provenance=("package:archicad_mcp.schemas/builtin.json",),
+    )
+
+
 def load_provider_snapshot(
     source_bytes: bytes,
     *,
@@ -429,7 +428,6 @@ def load_provider_snapshot(
         "source_sha256": source_sha256,
     }
     snapshot_revision = _sha256(_presentation_bytes(snapshot_descriptor))
-    source_presentation = _presentation_bytes(source_root)
 
     missing: Counter[str] = Counter()
     command_targets: dict[str, frozenset[str]] = {}
@@ -520,7 +518,6 @@ def load_provider_snapshot(
         revision=snapshot_revision,
         command_count=len(commands),
         definition_count=len(definitions),
-        source_presentation=source_presentation,
         records=records_tuple,
     )
 
