@@ -29,7 +29,6 @@ concurrency:
   queue: max
 
 env:
-  DIST_ARTIFACT_NAME: release-dist-${{ github.run_id }}
   UV_VERSION: "0.12.5"
   TWINE_VERSION: "7.0.0"
 
@@ -43,6 +42,7 @@ jobs:
     outputs:
       artifact_digest: ${{ steps.lineage.outputs.artifact_digest }}
       artifact_id: ${{ steps.lineage.outputs.artifact_id }}
+      artifact_name: ${{ steps.artifact.outputs.name }}
       artifact_set_sha256: ${{ steps.verify.outputs.artifact_set_sha256 || steps.existing.outputs.artifact_set_sha256 }}
       release_kind: ${{ steps.source.outputs.release_kind }}
       source_sha: ${{ steps.source.outputs.source_sha }}
@@ -105,11 +105,19 @@ jobs:
           fi
           printf 'release_kind=%s\n' "$MODE" >> "$GITHUB_OUTPUT"
 
+      - name: Bind the retained artifact to the exact source
+        id: artifact
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          TAG_OBJECT_SHA: ${{ steps.source.outputs.tag_object_sha }}
+        run: printf 'name=release-dist-%s-%s%s\n' "$GITHUB_RUN_ID" "$SOURCE_SHA" "${TAG_OBJECT_SHA:+-$TAG_OBJECT_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Discover an existing immutable artifact for this run
         id: existing
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.source.outputs.tag }}
+          ARTIFACT_NAME: ${{ steps.artifact.outputs.name }}
         run: |
           args=()
           if [[ -n "$RELEASE_TAG" ]]; then
@@ -118,7 +126,7 @@ jobs:
           python scripts/release_operations.py reuse-run-artifact \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --artifact-name "$DIST_ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
             --dist-dir dist --github-output "$GITHUB_OUTPUT" "${args[@]}"
 
       - name: Require exact-source successful master CI for a new production build
@@ -199,7 +207,7 @@ jobs:
         id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ env.DIST_ARTIFACT_NAME }}
+          name: ${{ steps.artifact.outputs.name }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -260,6 +268,7 @@ jobs:
       - name: Download and verify the exact immutable release artifacts
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
           ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
           ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
           ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
@@ -267,7 +276,7 @@ jobs:
         run: |
           python scripts/release_operations.py reuse-run-artifact \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
-            --artifact-name "$DIST_ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
             --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
             --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
             --dist-dir dist --github-output "$GITHUB_OUTPUT"
@@ -307,6 +316,7 @@ jobs:
       - name: Download and verify the exact immutable release artifacts
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
           ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
           ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
           ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
@@ -314,7 +324,7 @@ jobs:
         run: |
           python scripts/release_operations.py reuse-run-artifact \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
-            --artifact-name "$DIST_ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
             --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
             --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
             --dist-dir dist --github-output "$GITHUB_OUTPUT"
@@ -386,6 +396,7 @@ jobs:
       - name: Download and verify the exact immutable release artifacts
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
           ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
           ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
           ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
@@ -393,7 +404,7 @@ jobs:
         run: |
           python scripts/release_operations.py reuse-run-artifact \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
-            --artifact-name "$DIST_ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
             --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
             --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
             --dist-dir dist --github-output "$GITHUB_OUTPUT"
@@ -492,6 +503,7 @@ jobs:
       - name: Download and verify the exact immutable release artifacts
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ needs.build.outputs.artifact_name }}
           ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
           ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
           ARTIFACT_SET: ${{ needs.build.outputs.artifact_set_sha256 }}
@@ -499,7 +511,7 @@ jobs:
         run: |
           python scripts/release_operations.py reuse-run-artifact \
             --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
-            --artifact-name "$DIST_ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
+            --artifact-name "$ARTIFACT_NAME" --expected-workflow-head-sha "$GITHUB_SHA" \
             --expected-artifact-id "$ARTIFACT_ID" --expected-artifact-digest "$ARTIFACT_DIGEST" \
             --expected-version "$VERSION" --expected-set-sha256 "$ARTIFACT_SET" \
             --dist-dir dist --github-output "$GITHUB_OUTPUT"

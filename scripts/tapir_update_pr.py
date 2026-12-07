@@ -269,7 +269,9 @@ def propose(base: str, blob: str) -> None:
     verify_commit(base, head, blob)
     local_candidate(base, blob, head)
     master_is(base)
-    push("origin", f"{head}:refs/heads/{branch}")
+    ref = f"refs/heads/{branch}"
+    # An empty expected value permits only creation, never a fast-forward of a racing ref.
+    push(f"--force-with-lease={ref}:", "origin", f"{head}:{ref}")
     master_is(base)
     require(owned_pr() is None, "another Tapir PR appeared")
     pr = api(
