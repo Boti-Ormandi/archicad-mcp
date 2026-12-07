@@ -6,13 +6,12 @@ from typing import cast
 
 import aiohttp
 
+from archicad_mcp.config import OFFICIAL_PORTS
 from archicad_mcp.core.connection import ArchicadConnection
 from archicad_mcp.core.errors import ArchicadConnectionError
 from archicad_mcp.models import ArchicadInstance
 
 logger = logging.getLogger(__name__)
-
-PORT_RANGE = range(19723, 19744)
 
 
 class ConnectionManager:
@@ -28,7 +27,7 @@ class ConnectionManager:
 
     async def scan_and_connect(self) -> None:
         """Scan all ports and connect to active instances."""
-        tasks = [self._probe_port(port) for port in PORT_RANGE]
+        tasks = [self._probe_port(port) for port in OFFICIAL_PORTS]
         await asyncio.gather(*tasks, return_exceptions=True)
 
     def _drop_connection(self, port: int) -> None:

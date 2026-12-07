@@ -1,1 +1,1 @@
-"""Mock tests - HTTP mocked with aioresponses."""
+"""HTTP boundary tests using real loopback servers."""

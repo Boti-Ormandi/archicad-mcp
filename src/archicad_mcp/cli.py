@@ -17,7 +17,6 @@ from archicad_mcp.config import (
     DEFAULT_TRANSPORT,
     EXECUTION_MODEL,
     OFFICIAL_PORTS,
-    get_runtime_config,
 )
 from archicad_mcp.core.manager import ConnectionManager
 from archicad_mcp.schemas import SchemaCache
@@ -27,6 +26,7 @@ from archicad_mcp.schemas.updater import (
     UpdateOutcome,
     auto_update_enabled,
     load_packaged_tapir,
+    offline_mode_enabled,
     reset_schema_cache,
     run_update_check,
     schemas_status,
@@ -96,7 +96,7 @@ def _update_environment_payload() -> dict[str, Any]:
 
     offline: bool | None
     try:
-        offline = get_runtime_config().schema_update_mode == "offline"
+        offline = offline_mode_enabled()
     except ValueError:
         offline = None
     auto_enabled: bool | None

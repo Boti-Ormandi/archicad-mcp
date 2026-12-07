@@ -23,15 +23,6 @@ class ArchicadError(Exception):
         self.details = details or {}
         self.suggestion = suggestion
 
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize error for tool response."""
-        return {
-            "type": self.__class__.__name__,
-            "message": self.message,
-            "details": self.details,
-            "suggestion": self.suggestion,
-        }
-
 
 class ArchicadConnectionError(ArchicadError):
     """Archicad not reachable on port."""
@@ -47,17 +38,5 @@ class CommandError(ArchicadError):
 
 class TapirNotAvailableError(ArchicadError):
     """Tapir add-on not installed."""
-
-    pass
-
-
-class ScriptError(ArchicadError):
-    """Python script execution failed."""
-
-    pass
-
-
-class ScriptTimeoutError(ArchicadError):
-    """Script execution timed out."""
 
     pass

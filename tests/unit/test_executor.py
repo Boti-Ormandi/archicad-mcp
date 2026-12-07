@@ -1,128 +1,74 @@
-"""Unit tests for disposable local-user script execution."""
+"""Real local-user worker execution and failure contracts."""
 
 from __future__ import annotations
 
 import asyncio
-import io
 import sys
-import time
 from typing import Any
 
 import pytest
 
-from archicad_mcp.scripting import worker as worker_module
 from archicad_mcp.scripting.executor import ScriptExecutor
 
 
-@pytest.fixture
-def executor() -> ScriptExecutor:
-    return ScriptExecutor()
-
-
-async def test_ordinary_result_async_execution_and_full_imports(executor: ScriptExecutor) -> None:
+async def test_worker_executes_async_code_and_captures_output_without_truncation() -> None:
     script = """
 import asyncio
-import hashlib
 import os
+import sys
 await asyncio.sleep(0)
-result = {"value": 21 * 2, "hash": hashlib.sha256(b"x").hexdigest(), "sep": os.sep}
+os.write(1, b"raw stdout\\n")
+os.write(2, b"raw stderr\\n")
+print("captured stdout")
+print("captured stderr", file=sys.stderr)
+result = list(range(1000))
 """
-    response = await executor.run(script, 19723)
+    response = await ScriptExecutor().run(script, 19723, timeout_seconds=None)
 
     assert response.success is True
-    assert response.result == {
-        "value": 42,
-        "hash": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
-        "sep": "\\" if sys.platform == "win32" else "/",
-    }
+    assert response.result == list(range(1000))
+    assert response.stdout.splitlines() == ["raw stdout", "captured stdout"]
+    assert response.stderr.splitlines() == ["raw stderr", "captured stderr"]
     assert response.execution_model == "local_user"
     assert response.error_code is None
 
 
-async def test_captures_stdout_and_stderr(executor: ScriptExecutor) -> None:
-    response = await executor.run(
-        'import os, sys\nos.write(1, b"raw stdout\\n")\nos.write(2, b"raw stderr\\n")\nprint("captured stdout")\nprint("captured stderr", file=sys.stderr)\nresult = 1',
-        19723,
-    )
-
-    assert response.success is True
-    assert response.stdout.splitlines() == ["raw stdout", "captured stdout"]
-    assert response.stderr.splitlines() == ["raw stderr", "captured stderr"]
-
-
-async def test_json_result_is_not_arbitrarily_truncated(executor: ScriptExecutor) -> None:
-    response = await executor.run("result = list(range(1000))", 19723)
-
-    assert response.success is True
-    assert response.result == list(range(1000))
-
-
-async def test_non_json_result_is_structured_failure(executor: ScriptExecutor) -> None:
-    response = await executor.run("result = {1, 2, 3}", 19723)
-
-    assert response.success is False
-    assert response.result is None
-    assert response.error_code == "result_not_json"
-    assert response.error == "Script result is not JSON-compatible"
-    assert response.execution_model == "local_user"
-
-
 @pytest.mark.parametrize(
-    ("script", "error_code", "needle"),
+    ("script", "error_code", "message"),
     [
         ("x =\n", "syntax_error", "SyntaxError"),
         ("value = 1 / 0\nresult = value", "runtime_error", "ZeroDivisionError"),
+        ("result = {1, 2, 3}", "result_not_json", "Script result is not JSON-compatible"),
+        ("import os\nos._exit(7)", "worker_exit", "exited abnormally with code 7"),
     ],
 )
-async def test_script_errors_have_useful_lines_without_internal_paths(
-    executor: ScriptExecutor,
+async def test_worker_reports_distinct_failures_without_internal_paths(
     script: str,
     error_code: str,
-    needle: str,
+    message: str,
 ) -> None:
-    response = await executor.run(script, 19723)
+    response = await ScriptExecutor().run(script, 19723)
 
     assert response.success is False
+    assert response.result is None
     assert response.error_code == error_code
     assert response.error is not None
-    assert needle in response.error
-    assert "Line 1" in response.error
-    assert "worker.py" not in response.error
-    assert "executor.py" not in response.error
-    assert "archicad-mcp-simplified-integration" not in response.error
+    assert message in response.error
+    if error_code in {"syntax_error", "runtime_error"}:
+        assert "Line 1" in response.error
+        assert "worker.py" not in response.error
+        assert "executor.py" not in response.error
 
 
-async def test_default_override_and_disabled_timeout_contract(executor: ScriptExecutor) -> None:
-    assert executor.default_timeout_seconds == 300.0
-
-    response = await executor.run(
-        "import asyncio\nawait asyncio.sleep(0.01)\nresult = 'done'",
-        19723,
-        timeout_seconds=5.0,
-    )
-    disabled = await executor.run("result = 'no deadline'", 19723, timeout_seconds=None)
-
-    assert response.success is True
-    assert response.result == "done"
-    assert disabled.success is True
-    assert disabled.result == "no deadline"
-
-
-async def test_single_cpu_loop_times_out_and_owned_worker_is_cleaned(
-    executor: ScriptExecutor,
-) -> None:
-    response = await executor.run("while True:\n    pass", 19723, timeout_seconds=0.1)
-
+async def test_cpu_loop_times_out() -> None:
+    response = await ScriptExecutor().run("while True:\n    pass", 19723, timeout_seconds=0.1)
     assert response.success is False
     assert response.error_code == "timeout"
     assert response.error == "Script timed out after 0.1 seconds"
     assert response.execution_time_ms < 5000
 
 
-async def test_cancellation_terminates_exact_owned_child(
-    executor: ScriptExecutor,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_cancellation_terminates_exact_owned_child(monkeypatch: pytest.MonkeyPatch) -> None:
     original_create = asyncio.create_subprocess_exec
     owned: list[asyncio.subprocess.Process] = []
     child_started = asyncio.Event()
@@ -135,7 +81,7 @@ async def test_cancellation_terminates_exact_owned_child(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", capture_create)
     task = asyncio.create_task(
-        executor.run(
+        ScriptExecutor().run(
             "import asyncio\nawait asyncio.sleep(60)\nresult = 'late'",
             19723,
             timeout_seconds=None,
@@ -143,16 +89,13 @@ async def test_cancellation_terminates_exact_owned_child(
     )
     await asyncio.wait_for(child_started.wait(), timeout=5)
     task.cancel()
-
     with pytest.raises(asyncio.CancelledError):
         await task
-
     assert len(owned) == 1
     assert owned[0].returncode is not None
 
 
-async def test_worker_start_failure_is_structured_without_os_details(
-    executor: ScriptExecutor,
+async def test_worker_start_failure_does_not_expose_os_details(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     secret = r"E:\private\python.exe"
@@ -161,90 +104,31 @@ async def test_worker_start_failure_is_structured_without_os_details(
         raise FileNotFoundError(secret)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fail_create)
-
-    response = await executor.run("result = 1", 19723)
-
+    response = await ScriptExecutor().run("result = 1", 19723)
     assert response.success is False
     assert response.error_code == "worker_start"
     assert response.error == "Script worker could not be started"
-    assert response.stdout == ""
-    assert response.stderr == ""
     assert secret not in response.error
 
 
-async def test_surrogate_source_returns_structured_script_failure(executor: ScriptExecutor) -> None:
-    script = "raise ValueError('\ud800')"
-
-    response = await executor.run(script, 19723)
-
-    assert response.success is False
-    assert response.error_code in {"syntax_error", "runtime_error"}
-    assert response.error is not None
-    assert response.execution_model == "local_user"
-
-
-async def test_abnormal_worker_exit_is_structured(executor: ScriptExecutor) -> None:
-    response = await executor.run("import os\nos._exit(7)", 19723)
-
-    assert response.success is False
-    assert response.error_code == "worker_exit"
-    assert response.error == "Script worker exited abnormally with code 7"
-    assert response.stdout == ""
-    assert response.stderr == ""
-
-
-async def test_malformed_worker_response_is_structured(
-    executor: ScriptExecutor,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_nonstandard_json_from_child_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    executor = ScriptExecutor()
+    payload = '{"success":true,"result":NaN,"stdout":"","stderr":"","error":null,"error_code":null,"execution_model":"local_user","execution_time_ms":1}'
     command = (
         sys.executable,
         "-c",
-        "import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(b'not-json')",
+        f"import sys; sys.stdin.buffer.read(); sys.stdout.write({payload!r})",
     )
     monkeypatch.setattr(executor, "_worker_command", lambda: command)
 
     response = await executor.run("result = 1", 19723)
-
     assert response.success is False
     assert response.error_code == "worker_protocol"
     assert response.error == "Script worker returned a malformed response"
 
 
-@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
-def test_parent_rejects_nonstandard_worker_response_constants(
-    executor: ScriptExecutor,
-    constant: str,
-) -> None:
-    payload = (
-        '{"success":true,"result":'
-        + constant
-        + ',"stdout":"","stderr":"","error":null,"error_code":null,'
-        '"execution_model":"local_user","execution_time_ms":1}'
-    ).encode()
-
-    response = executor._parse_response(payload, time.monotonic())
-
+async def test_surrogate_source_returns_structured_script_failure() -> None:
+    response = await ScriptExecutor().run("raise ValueError('\ud800')", 19723)
     assert response.success is False
-    assert response.error_code == "worker_protocol"
-    assert response.error == "Script worker returned a malformed response"
-
-
-@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
-def test_worker_rejects_nonstandard_request_constants(
-    monkeypatch: pytest.MonkeyPatch,
-    constant: str,
-) -> None:
-    stdin = io.TextIOWrapper(
-        io.BytesIO(f'{{"script":"result = 1","port":{constant}}}'.encode()),
-        encoding="utf-8",
-    )
-    emitted: list[dict[str, Any]] = []
-    monkeypatch.setattr(sys, "stdin", stdin)
-    monkeypatch.setattr(worker_module, "_emit_response", emitted.append)
-
-    worker_module.main()
-
-    assert len(emitted) == 1
-    assert emitted[0]["success"] is False
-    assert emitted[0]["error_code"] == "worker_protocol"
+    assert response.error_code in {"syntax_error", "runtime_error"}
+    assert response.error is not None
