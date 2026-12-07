@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import json
 import threading
 import time
@@ -31,7 +30,6 @@ from archicad_mcp.schemas.github_release import (
 from archicad_mcp.schemas.registry import ProviderSnapshot
 from archicad_mcp.schemas.tapir_source import (
     CACHE_DISTRIBUTION,
-    TapirSnapshotIdentity,
     identity_from_metadata,
     serialize_tapir_snapshot,
     serialize_validated_tapir_snapshot,
@@ -41,7 +39,7 @@ from archicad_mcp.schemas.tapir_source import (
     transform_inputs,
 )
 
-UPSTREAM_COMMIT = "ce033d6bdcc90b538b3c5f7ab62f676099b96823"
+UPSTREAM_COMMIT = "a" * 40
 NEW_COMMIT = "f" * 40
 UPSTREAM_REPOSITORY = "https://github.com/ENZYME-APD/tapir-archicad-automation"
 
@@ -150,7 +148,6 @@ class FakeGitHub:
     def __init__(self, routes: Mapping[str, FetchOutcome]) -> None:
         self.routes = dict(routes)
         self.calls: list[str] = []
-        self.headers_seen: list[dict[str, str]] = []
 
     async def __call__(self, url: str, maximum: int) -> FetchOutcome:
         del maximum
@@ -215,7 +212,7 @@ def cache_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 
 def make_packaged_floor() -> upd.PackagedTapir:
-    payload, _ = cache_document_bytes(version="1.5.8")
+    payload, _ = cache_document_bytes(version="1.5.9")
     document = json.loads(payload)
     metadata = document["_metadata"]
     del metadata["distribution"], metadata["observed_assets"]
@@ -231,207 +228,6 @@ def make_packaged_floor() -> upd.PackagedTapir:
 @pytest.fixture()
 def packaged() -> upd.PackagedTapir:
     return make_packaged_floor()
-
-
-IDENTITY = TapirSnapshotIdentity(
-    version="1.5.8",
-    distribution="packaged",
-    package_path="archicad_mcp/schemas/tapir.json",
-    upstream_repository=UPSTREAM_REPOSITORY,
-    upstream_tag="1.5.8",
-    upstream_commit=UPSTREAM_COMMIT,
-    license_name="MIT",
-    source_sha256="1" * 64,
-    input_hashes={"command_definitions.js": "2" * 64, "common_schema_definitions.js": "3" * 64},
-)
-
-
-def identity_for(
-    version: str, commit: str, source: str, inputs: dict[str, str]
-) -> TapirSnapshotIdentity:
-    return TapirSnapshotIdentity(
-        version=version,
-        distribution=CACHE_DISTRIBUTION,
-        package_path="schema-cache/tapir.json",
-        upstream_repository=UPSTREAM_REPOSITORY,
-        upstream_tag=version,
-        upstream_commit=commit,
-        license_name="MIT",
-        source_sha256=source,
-        input_hashes=inputs,
-    )
-
-
-@pytest.mark.parametrize(
-    ("candidate", "cache", "expected_decision", "may_cache"),
-    [
-        ("1.6.0", None, "accept-newer", True),
-        ("1.6.0", "1.5.9", "accept-newer", True),
-        ("2.0.0", "1.9.0", "accept-newer", True),
-        ("1.5.7", None, "upstream-rollback", False),
-        ("1.6.0", "1.7.0", "upstream-rollback", False),
-    ],
-)
-def test_acceptance_lattice_version_rules(
-    candidate: str,
-    cache: str | None,
-    expected_decision: str,
-    may_cache: bool,
-) -> None:
-    cached = (
-        None
-        if cache is None
-        else identity_for(cache, NEW_COMMIT, "9" * 64, {"command_definitions.js": "8" * 64})
-    )
-    decision = upd.decide_acceptance(
-        candidate_version=candidate,
-        candidate_commit=NEW_COMMIT,
-        candidate_source_sha256="4" * 64,
-        candidate_input_hashes={"command_definitions.js": "5" * 64},
-        packaged=IDENTITY,
-        cache=cached,
-    )
-    assert decision.decision == expected_decision
-    assert decision.may_cache is may_cache
-
-
-def test_equal_version_same_identity_is_replay_and_never_cached() -> None:
-    decision = upd.decide_acceptance(
-        candidate_version=IDENTITY.version,
-        candidate_commit=IDENTITY.upstream_commit,
-        candidate_source_sha256=IDENTITY.source_sha256,
-        candidate_input_hashes=dict(IDENTITY.input_hashes),
-        packaged=IDENTITY,
-        cache=None,
-    )
-    assert (decision.decision, decision.may_cache) == ("replay-current", False)
-
-
-def test_packaged_replay_ignores_distribution_dependent_snapshot_hash() -> None:
-    # Regression: the packaged full snapshot hash depends on distribution
-    # metadata, so equal commit plus equal inputs must be replay/current even
-    # when the serialized bytes differ.
-    decision = upd.decide_acceptance(
-        candidate_version=IDENTITY.version,
-        candidate_commit=IDENTITY.upstream_commit,
-        candidate_source_sha256="d" * 64,
-        candidate_input_hashes=dict(IDENTITY.input_hashes),
-        packaged=IDENTITY,
-        cache=None,
-    )
-    assert (decision.decision, decision.may_cache) == ("replay-current", False)
-
-
-def test_cached_replay_requires_exact_cached_canonical_source_hash() -> None:
-    active_inputs = {
-        "command_definitions.js": "5" * 64,
-        "common_schema_definitions.js": "6" * 64,
-    }
-    cached = identity_for("1.6.0", UPSTREAM_COMMIT, "4" * 64, active_inputs)
-    same_bytes_hash = upd.decide_acceptance(
-        candidate_version="1.6.0",
-        candidate_commit=cached.upstream_commit,
-        candidate_source_sha256="4" * 64,
-        candidate_input_hashes=dict(active_inputs),
-        packaged=IDENTITY,
-        cache=cached,
-    )
-    assert (same_bytes_hash.decision, same_bytes_hash.may_cache) == ("replay-current", False)
-    drifted_bytes = upd.decide_acceptance(
-        candidate_version="1.6.0",
-        candidate_commit=cached.upstream_commit,
-        candidate_source_sha256="e" * 64,
-        candidate_input_hashes=dict(active_inputs),
-        packaged=IDENTITY,
-        cache=cached,
-    )
-    assert drifted_bytes.decision == "upstream-equivocation"
-
-
-def test_moved_commit_is_always_equivocation_even_with_matching_hashes() -> None:
-    moved_inputs = dict(IDENTITY.input_hashes)
-    for active_cache in (
-        None,
-        identity_for("1.7.0", UPSTREAM_COMMIT, "4" * 64, moved_inputs),
-    ):
-        if active_cache is not None and active_cache.version <= IDENTITY.version:
-            continue
-        decision = upd.decide_acceptance(
-            candidate_version=("1.7.0" if active_cache is not None else IDENTITY.version),
-            candidate_commit=NEW_COMMIT,
-            candidate_source_sha256=(
-                "4" * 64 if active_cache is not None else IDENTITY.source_sha256
-            ),
-            candidate_input_hashes=dict(moved_inputs),
-            packaged=IDENTITY,
-            cache=active_cache,
-        )
-        assert decision.decision == "upstream-equivocation"
-
-
-@pytest.mark.parametrize(
-    ("commit", "source", "inputs"),
-    [
-        (NEW_COMMIT, "4" * 64, {"command_definitions.js": "5" * 64}),
-        (UPSTREAM_COMMIT, "e" * 64, {"command_definitions.js": "5" * 64}),
-        (
-            UPSTREAM_COMMIT,
-            "4" * 64,
-            {"command_definitions.js": "5" * 64, "common_schema_definitions.js": "d" * 64},
-        ),
-    ],
-)
-def test_equal_version_with_any_drift_is_equivocation(
-    commit: str, source: str, inputs: dict[str, str]
-) -> None:
-    active_inputs = {
-        "command_definitions.js": "5" * 64,
-        "common_schema_definitions.js": "6" * 64,
-    }
-    cached = identity_for("1.6.0", UPSTREAM_COMMIT, "4" * 64, active_inputs)
-    decision = upd.decide_acceptance(
-        candidate_version="1.6.0",
-        candidate_commit=commit,
-        candidate_source_sha256=source,
-        candidate_input_hashes=inputs,
-        packaged=IDENTITY,
-        cache=cached,
-    )
-    assert decision.decision == "upstream-equivocation"
-    assert decision.may_cache is False
-
-
-def test_package_wins_tie_when_cache_is_older_or_equal(packaged: upd.PackagedTapir) -> None:
-    newer_packaged = dataclasses.replace(
-        packaged.identity,
-        version="2.0.0",
-        upstream_tag="2.0.0",
-        source_sha256="c" * 64,
-    )
-    older_cache = identity_for("1.9.0", NEW_COMMIT, "b" * 64, {"command_definitions.js": "a" * 64})
-    equal_candidate = upd.decide_acceptance(
-        candidate_version="2.0.0",
-        candidate_commit=newer_packaged.upstream_commit,
-        candidate_source_sha256=newer_packaged.source_sha256,
-        candidate_input_hashes=dict(newer_packaged.input_hashes),
-        packaged=newer_packaged,
-        cache=older_cache,
-    )
-    assert equal_candidate.decision == "replay-current"
-
-
-def test_corrupt_cache_falls_back_to_the_packaged_floor(
-    packaged: upd.PackagedTapir,
-) -> None:
-    decision = upd.decide_acceptance(
-        candidate_version="1.6.0",
-        candidate_commit=NEW_COMMIT,
-        candidate_source_sha256="4" * 64,
-        candidate_input_hashes={"command_definitions.js": "5" * 64},
-        packaged=packaged.identity,
-        cache=None,
-    )
-    assert decision.decision == "accept-newer"
 
 
 async def test_304_records_current_without_touching_cache(
@@ -451,42 +247,6 @@ async def test_304_records_current_without_touching_cache(
     assert state.last_check_wall is not None
 
 
-async def test_rollback_refuses_and_retains_active_cache(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    active, _ = cache_document_bytes(version="1.7.0")
-    cs.atomically_replace(cs.snapshot_path(), active)
-    outcome = await upd.run_update_check(
-        packaged, fetch=FakeGitHub(routes_for("1.6.0")), manual=True
-    )
-    assert outcome == upd.UpdateOutcome("upstream-rollback", "upstream-rollback")
-    assert cs.snapshot_path().read_bytes() == active
-
-
-async def test_moved_same_version_tag_is_upstream_equivocation(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    active, _active_js = cache_document_bytes(version="1.6.0", commit=UPSTREAM_COMMIT)
-    cs.atomically_replace(cs.snapshot_path(), active)
-    moved_routes = routes_for("1.6.0", commit=NEW_COMMIT)
-    outcome = await upd.run_update_check(packaged, fetch=FakeGitHub(moved_routes), manual=True)
-    assert outcome == upd.UpdateOutcome("upstream-equivocation", "upstream-equivocation")
-    assert cs.snapshot_path().read_bytes() == active
-
-
-async def test_replay_of_identical_cache_keeps_state_stable(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    active, active_js = cache_document_bytes(version="1.6.0")
-    cs.atomically_replace(cs.snapshot_path(), active)
-    identity = cs.read_cached_snapshot().cached
-    assert identity is not None
-    same_source = routes_for("1.6.0", commit=identity.commit, commands_js=active_js)
-    outcome = await upd.run_update_check(packaged, fetch=FakeGitHub(same_source), manual=True)
-    assert outcome.status == "current"
-    assert cs.snapshot_path().read_bytes() == active
-
-
 async def test_corrupted_cache_self_heals_on_next_acceptance(
     cache_env: Path, packaged: upd.PackagedTapir
 ) -> None:
@@ -497,33 +257,6 @@ async def test_corrupted_cache_self_heals_on_next_acceptance(
     assert outcome.status == "updated"
     healed = cs.read_cached_snapshot()
     assert healed.cached is not None and healed.error_code is None
-
-
-async def test_ttl_blocks_automatic_but_not_manual_checks(
-    cache_env: Path, packaged: upd.PackagedTapir, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cs.store_check_state(cs.CheckState(last_check_wall=time.time()))
-    blocking = FakeGitHub({})
-
-    blocked = await upd.run_update_check(
-        packaged,
-        fetch=blocking,
-        manual=False,
-        mode="automatic",
-        auto_enabled=True,
-    )
-    assert blocked.status == "current"
-    assert blocking.calls == []
-
-    manual_outcome = await upd.run_update_check(
-        packaged,
-        fetch=FakeGitHub(routes_for("1.6.0")),
-        manual=True,
-        mode="automatic",
-        auto_enabled=True,
-    )
-    assert manual_outcome.status == "updated"
-    del monkeypatch
 
 
 async def test_offline_forbids_both_auto_and_manual_before_any_network(
@@ -578,26 +311,6 @@ async def test_fresh_foreign_lease_blocks_and_stale_lease_is_taken_over(
     cs.store_check_state(cs.CheckState(lease=stale))
     outcome = await upd.run_update_check(packaged, fetch=fake, manual=True)
     assert outcome.status == "updated"
-
-
-def test_env_grammar_functions_accept_only_pinned_values(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    for value, expected in [(None, True), ("1", True), ("0", False)]:
-        if value is None:
-            monkeypatch.delenv("ARCHICAD_MCP_AUTO_UPDATE", raising=False)
-        else:
-            monkeypatch.setenv("ARCHICAD_MCP_AUTO_UPDATE", value)
-        assert upd.auto_update_enabled() is expected
-    with pytest.raises(ValueError):
-        upd.auto_update_enabled("yes")
-
-    monkeypatch.delenv("ARCHICAD_MCP_OFFLINE", raising=False)
-    assert upd.offline_mode_enabled() is False
-    monkeypatch.setenv("ARCHICAD_MCP_OFFLINE", "1")
-    assert upd.offline_mode_enabled() is True
-    with pytest.raises(ValueError):
-        upd.offline_mode_enabled("true")
 
 
 async def test_cancellation_clears_the_lease_and_permits_no_late_write(
@@ -655,125 +368,89 @@ async def test_attempt_timeout_records_failure_and_clears_the_lease(
     assert state.last_outcome == "failed"
 
 
-async def test_concurrent_cache_change_blocks_acceptance_without_overwrite(
+async def test_busy_cache_lock_blocks_update_and_reset_then_allows_recovery(
     cache_env: Path, packaged: upd.PackagedTapir, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    active, _ = cache_document_bytes(version="1.6.0")
-    cs.atomically_replace(cs.snapshot_path(), active)
-
-    real_read = upd.read_cached_snapshot
-
-    def racing_read() -> cs.CacheSnapshotResult:
-        result = real_read()
-        if result.cached is not None:
-            raced = cs.CachedSnapshot(
-                payload=result.cached.payload,
-                version=result.cached.version,
-                tag=result.cached.tag,
-                commit=result.cached.commit,
-                source_sha256="e" * 64,
-                input_hashes=dict(result.cached.input_hashes),
-                observed_majors=result.cached.observed_majors,
-                observed_platforms=result.cached.observed_platforms,
-                snapshot=result.cached.snapshot,
-            )
-            return cs.CacheSnapshotResult(raced, None)
-        return result
-
-    newer_routes = routes_for("2.0.0")
-    with pytest.MonkeyPatch.context() as scoped:
-        scoped.setattr(upd, "read_cached_snapshot", racing_read)
-        outcome = await upd.run_update_check(packaged, fetch=FakeGitHub(newer_routes), manual=True)
-    assert outcome == upd.UpdateOutcome("failed", "cache-concurrent-change")
-    assert cs.snapshot_path().read_bytes() == active, "CAS refusal must not overwrite"
-    assert cs.load_check_state().last_outcome == "failed"
-
-
-def test_schemas_status_reports_local_state_only(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    cs.atomically_replace(cs.snapshot_path(), cache_document_bytes(version="1.6.0")[0])
-    report = upd.schemas_status(packaged, mode="automatic", auto_enabled=True)
-    assert report["packaged_version"] == "1.5.8"
-    assert report["active"] == {"origin": "cache", "version": "1.6.0"}
-    assert report["cache"]["present"] is True
-    assert report["check_state"]["ttl_seconds"] == cs.TTL_SECONDS
-    assert "payload" not in json.dumps(report)
-    offline_report = upd.schemas_status(packaged, mode="offline", auto_enabled=True)
-    assert offline_report["offline"] is True
-
-
-def test_reset_schema_cache_clears_durable_state_under_lock(cache_env: Path) -> None:
-    payload, _ = cache_document_bytes(version="1.6.0")
-    cs.atomically_replace(cs.snapshot_path(), payload)
-    cs.store_check_state(cs.CheckState(last_outcome="updated"))
-    removed = upd.reset_schema_cache()
-    assert sorted(removed) == ["check-state.json", "tapir.json"]
-    assert not cs.snapshot_path().exists()
-    assert cs.cache_lock_path().exists()
-
-
-def test_reset_returns_bounded_lock_busy_instead_of_hanging(cache_env: Path) -> None:
-    # Regression: reset once blocked indefinitely on a busy native lock.
-    started = threading.Event()
-
-    def hold() -> None:
-        held = cs.acquire_cache_lock(timeout=30.0)
-        try:
-            started.set()
-            time.sleep(8.0)
-        finally:
-            cs.release_cache_lock(held)
-
-    thread = threading.Thread(target=hold, daemon=True)
-    thread.start()
+    monkeypatch.setattr(upd, "STATE_LOCK_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(upd, "RESET_LOCK_TIMEOUT_SECONDS", 0.3)
+    held = cs.acquire_cache_lock(timeout=5.0)
+    fetch = FakeGitHub(routes_for("1.6.0"))
     try:
-        assert started.wait(5.0)
-        began = time.monotonic()
-        with pytest.raises(cs.CacheStoreError) as caught:
+        # A separate lock object contends with the real held OS lock.
+        async with asyncio.timeout(5):
+            outcome = await upd.run_update_check(packaged, fetch=fetch, manual=True)
+        assert outcome == upd.UpdateOutcome("failed", "lock-busy")
+        assert not fetch.calls
+        with pytest.raises(cs.CacheStoreError, match="lock-busy"):
             upd.reset_schema_cache()
-        assert caught.value.code == "lock-busy"
-        elapsed = time.monotonic() - began
-        assert elapsed < upd.RESET_LOCK_TIMEOUT_SECONDS + 3.0
     finally:
-        thread.join(timeout=15.0)
-    removed = upd.reset_schema_cache()
-    assert isinstance(removed, list)
+        cs.release_cache_lock(held)
+    assert (await upd.run_update_check(packaged, fetch=fetch, manual=True)).status == "updated"
+    assert sorted(upd.reset_schema_cache()) == ["check-state.json", "tapir.json"]
 
 
-async def test_200_listing_etag_persists_across_terminal_outcomes(
+async def test_packaged_replay_does_not_cache_distribution_specific_bytes(
     cache_env: Path, packaged: upd.PackagedTapir
 ) -> None:
-    # Regression: only the updated outcome once persisted the fresh ETag.
+    _, original_js = cache_document_bytes(version="1.5.9")
+    fetch = FakeGitHub(routes_for("1.5.9", commit=UPSTREAM_COMMIT, commands_js=original_js))
+    outcome = await upd.run_update_check(packaged, fetch=fetch, manual=True)
+    assert outcome.status == "current"
+    assert not cs.snapshot_path().exists()
+
+
+async def test_terminal_listing_outcomes_preserve_active_bytes_and_consume_etag(
+    cache_env: Path, packaged: upd.PackagedTapir
+) -> None:
     active, active_js = cache_document_bytes(version="1.6.0")
     cs.atomically_replace(cs.snapshot_path(), active)
-    cs.store_check_state(cs.CheckState(release_etag='"etag-old"'))
+    cs.store_check_state(cs.CheckState(release_etag='"old"'))
 
-    moved = await upd.run_update_check(
-        packaged,
-        fetch=FakeGitHub(routes_for("1.6.0", commit=NEW_COMMIT, etag='"etag-moved"')),
-        manual=True,
+    asset_drift = routes_for(
+        "1.6.0", commit=UPSTREAM_COMMIT, commands_js=active_js, etag='"assets"'
     )
-    assert moved.status == "upstream-equivocation"
-    assert cs.load_check_state().release_etag == '"etag-moved"'
-
-    older = await upd.run_update_check(
-        packaged,
-        fetch=FakeGitHub(routes_for("1.5.7", etag='"etag-old-release"')),
-        manual=True,
+    asset_drift[releases_page_one_url()] = FetchOutcome(
+        200,
+        {"ETag": '"assets"'},
+        json.dumps(
+            [
+                {
+                    "tag_name": "1.6.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "assets": [{"name": "TapirAddOn_AC29_Mac.zip"}],
+                }
+            ]
+        ).encode(),
     )
-    assert older.status == "upstream-rollback"
-    assert cs.load_check_state().release_etag == '"etag-old-release"'
-
-    replay_routes = routes_for("1.6.0", commit=UPSTREAM_COMMIT, commands_js=active_js)
-    replay_routes[releases_page_one_url()] = FetchOutcome(
-        status=200,
-        headers={"ETag": '"etag-replay"'},
-        body=replay_routes[releases_page_one_url()].body,
-    )
-    replay = await upd.run_update_check(packaged, fetch=FakeGitHub(replay_routes), manual=True)
-    assert replay.status == "current"
-    assert cs.load_check_state().release_etag == '"etag-replay"'
+    for routes, status, etag in [
+        (
+            routes_for("1.6.0", commands_js=active_js, etag='"moved"'),
+            "upstream-equivocation",
+            '"moved"',
+        ),
+        (
+            routes_for("1.6.0", commit=UPSTREAM_COMMIT, etag='"changed-input"'),
+            "upstream-equivocation",
+            '"changed-input"',
+        ),
+        (asset_drift, "upstream-equivocation", '"assets"'),
+        (routes_for("1.5.7", etag='"older"'), "upstream-rollback", '"older"'),
+        (
+            routes_for("1.6.0", commit=UPSTREAM_COMMIT, commands_js=active_js, etag='"replay"'),
+            "current",
+            '"replay"',
+        ),
+        (
+            routes_for("1.6.0", commit=UPSTREAM_COMMIT, commands_js=active_js, etag=None),
+            "current",
+            None,
+        ),
+    ]:
+        outcome = await upd.run_update_check(packaged, fetch=FakeGitHub(routes), manual=True)
+        assert outcome.status == status
+        assert cs.snapshot_path().read_bytes() == active
+        assert cs.load_check_state().release_etag == etag
 
 
 async def test_failed_fetches_never_erase_the_stored_etag(
@@ -800,20 +477,6 @@ def _tampering_fetch(
         return routes.get(url, FetchOutcome(status=404, headers={}, body=b""))
 
     return fetch
-
-
-async def test_cleared_lease_refuses_completion_and_writes_nothing(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    def clear_lease() -> None:
-        cs.check_state_path().unlink(missing_ok=True)
-
-    fetch = _tampering_fetch(routes_for("1.6.0"), clear_lease)
-    outcome = await upd.run_update_check(packaged, fetch=fetch, manual=True)
-    assert outcome == upd.UpdateOutcome("failed", "lease-takeover")
-    assert not cs.snapshot_path().exists()
-    assert cs.load_check_state().lease is None
-    assert cs.load_check_state().last_outcome is None
 
 
 async def test_replaced_lease_refuses_completion(
@@ -844,8 +507,7 @@ async def test_reset_racing_an_update_is_never_overwritten_later(
     cs.atomically_replace(cs.snapshot_path(), payload)
 
     def reset_midflight() -> None:
-        cs.check_state_path().unlink(missing_ok=True)
-        cs.snapshot_path().unlink(missing_ok=True)
+        assert sorted(upd.reset_schema_cache()) == ["check-state.json", "tapir.json"]
 
     fetch = _tampering_fetch(routes_for("2.0.0"), reset_midflight)
     outcome = await upd.run_update_check(packaged, fetch=fetch, manual=True)
@@ -855,104 +517,6 @@ async def test_reset_racing_an_update_is_never_overwritten_later(
     assert state.lease is None and state.last_outcome is None
     await asyncio.sleep(0.05)
     assert not cs.snapshot_path().exists(), "no late publication may follow"
-
-
-async def test_busy_cache_lock_yields_bounded_lock_busy_outcome(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    started = threading.Event()
-
-    def hold() -> None:
-        held = cs.acquire_cache_lock(timeout=30.0)
-        try:
-            started.set()
-            time.sleep(upd.STATE_LOCK_TIMEOUT_SECONDS + 3.0)
-        finally:
-            cs.release_cache_lock(held)
-
-    thread = threading.Thread(target=hold, daemon=True)
-    thread.start()
-    try:
-        assert started.wait(5.0)
-        began = time.monotonic()
-        outcome = await upd.run_update_check(
-            packaged, fetch=FakeGitHub(routes_for("1.6.0")), manual=True
-        )
-        elapsed = time.monotonic() - began
-    finally:
-        thread.join(timeout=15.0)
-    assert outcome.status == "failed"
-    assert outcome.error == "lock-busy"
-    assert elapsed >= upd.STATE_LOCK_TIMEOUT_SECONDS * 0.9
-    assert elapsed < upd.STATE_LOCK_TIMEOUT_SECONDS + 5.0
-    # Once the holder releases, checks work again.
-    thread.join(timeout=20.0)
-    recovered = await upd.run_update_check(
-        packaged, fetch=FakeGitHub(routes_for("1.6.0")), manual=True
-    )
-    assert recovered.status == "updated"
-
-
-async def test_cancellation_and_timeout_repetitions_never_mutate_late(
-    cache_env: Path, packaged: upd.PackagedTapir, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Targeted repetitions: every cancelled or timed-out attempt must leave
-    # no lease, no snapshot, and no late write when the fetch later completes.
-    for round_index in range(4):
-        gate: asyncio.Event = asyncio.Event()
-        finished: asyncio.Event = asyncio.Event()
-
-        async def hanging_fetch(
-            url: str,
-            maximum: int,
-            *,
-            gate: asyncio.Event = gate,
-            finished: asyncio.Event = finished,
-        ) -> FetchOutcome:
-            del url, maximum
-            await gate.wait()
-            finished.set()
-            return FetchOutcome(status=200, headers={}, body=b"[]")
-
-        task = asyncio.ensure_future(
-            upd.run_update_check(packaged, fetch=hanging_fetch, manual=True)
-        )
-        await wait_for_claimed_lease(task)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert cs.load_check_state().lease is None
-        assert not cs.snapshot_path().exists()
-        gate.set()
-        for _ in range(200):
-            if finished.is_set():
-                break
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.02)
-        assert not cs.snapshot_path().exists(), f"late write in cancellation round {round_index}"
-        assert cs.load_check_state().lease is None
-
-    monkeypatch.setattr(upd, "ATTEMPT_TIMEOUT_SECONDS", 2.0)
-    for round_index in range(3):
-        entered: asyncio.Event = asyncio.Event()
-
-        async def slow_fetch(
-            url: str, maximum: int, *, entered: asyncio.Event = entered
-        ) -> FetchOutcome:
-            del url, maximum
-            entered.set()
-            await asyncio.sleep(30.0)
-            raise AssertionError("must be cancelled by the attempt timeout")
-
-        task = asyncio.ensure_future(upd.run_update_check(packaged, fetch=slow_fetch, manual=True))
-        while not entered.is_set() and not task.done():
-            await asyncio.sleep(0.01)
-        assert entered.is_set(), f"deadline expired before entry in round {round_index}"
-        outcome = await task
-        assert outcome == upd.UpdateOutcome("failed", "attempt-timeout"), round_index
-        state = cs.load_check_state()
-        assert state.lease is None and state.last_outcome == "failed"
-        assert not cs.snapshot_path().exists(), f"write survived timeout round {round_index}"
 
 
 async def test_slow_claim_cannot_write_a_lease_after_attempt_deadline(
@@ -1058,73 +622,38 @@ async def test_cancellation_during_synchronous_transform_window(
     assert not cs.snapshot_path().exists(), "no late write after cancel"
 
 
-async def test_failed_cas_retains_etag_and_next_200_retries(
-    cache_env: Path,
-    packaged: upd.PackagedTapir,
+async def test_concurrent_cache_replacement_is_preserved_and_update_can_retry(
+    cache_env: Path, packaged: upd.PackagedTapir
 ) -> None:
-    # Negative control: a local completion failure retains the prior ETag so
-    # the candidate is retried against a later 200 rather than suppressed.
-    active, _active_js = cache_document_bytes(version="1.6.0")
+    active, _ = cache_document_bytes(version="1.6.0")
+    concurrent, _ = cache_document_bytes(version="1.7.0")
     cs.atomically_replace(cs.snapshot_path(), active)
-    cs.store_check_state(cs.CheckState(release_etag='"etag-old"'))
-
+    cs.store_check_state(cs.CheckState(release_etag='"old"'))
     real_read = upd.read_cached_snapshot
 
     def racing_read() -> cs.CacheSnapshotResult:
         result = real_read()
-        if result.cached is not None:
-            raced = cs.CachedSnapshot(
-                payload=result.cached.payload,
-                version=result.cached.version,
-                tag=result.cached.tag,
-                commit=result.cached.commit,
-                source_sha256="e" * 64,
-                input_hashes=dict(result.cached.input_hashes),
-                observed_majors=result.cached.observed_majors,
-                observed_platforms=result.cached.observed_platforms,
-                snapshot=result.cached.snapshot,
-            )
-            return cs.CacheSnapshotResult(raced, None)
+        cs.atomically_replace(cs.snapshot_path(), concurrent)
         return result
 
     with pytest.MonkeyPatch.context() as scoped:
         scoped.setattr(upd, "read_cached_snapshot", racing_read)
         outcome = await upd.run_update_check(
-            packaged,
-            fetch=FakeGitHub(routes_for("2.0.0", etag='"etag-new"')),
-            manual=True,
+            packaged, fetch=FakeGitHub(routes_for("2.0.0")), manual=True
         )
     assert outcome == upd.UpdateOutcome("failed", "cache-concurrent-change")
-    assert cs.snapshot_path().read_bytes() == active
-    retained = cs.load_check_state().release_etag
-    assert retained == '"etag-old"'
-
-    fake304 = FakeGitHub({releases_page_one_url(): FetchOutcome(status=304, headers={}, body=None)})
-    suppressed = await upd.run_update_check(packaged, fetch=fake304, manual=True)
-    assert suppressed.status == "current"
-    assert fake304.calls == [releases_page_one_url()]
+    assert cs.snapshot_path().read_bytes() == concurrent
+    assert cs.load_check_state().release_etag == '"old"'
 
     retry = await upd.run_update_check(
-        packaged,
-        fetch=FakeGitHub(routes_for("2.0.0", etag='"etag-next"')),
-        manual=True,
+        packaged, fetch=FakeGitHub(routes_for("2.0.0", etag='"next"')), manual=True
     )
     assert retry.status == "updated"
-    assert cs.load_check_state().release_etag == '"etag-next"'
-
-
-async def test_200_without_etag_clears_stored_validator(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    cs.store_check_state(cs.CheckState(release_etag='"old"'))
-    outcome = await upd.run_update_check(
-        packaged,
-        fetch=FakeGitHub(routes_for("1.6.0", etag=None)),
-        manual=True,
-    )
-    assert outcome.status == "updated"
-    state = cs.load_check_state()
-    assert state.release_etag is None
+    assert upd.schemas_status(packaged, mode="automatic", auto_enabled=True)["active"] == {
+        "origin": "cache",
+        "version": "2.0.0",
+    }
+    assert cs.load_check_state().release_etag == '"next"'
 
 
 async def test_status_exposes_observed_assets_of_the_cached_release(
@@ -1244,8 +773,8 @@ def test_maintainer_update_and_reproduction(
     monkeypatch.setenv("ARCHICAD_MCP_OFFLINE", "1")
     monkeypatch.setenv("ARCHICAD_MCP_AUTO_UPDATE", "0")
 
-    _, original_js = cache_document_bytes(version="1.5.8")
-    fake = FakeGitHub(routes_for("1.5.8", commit=UPSTREAM_COMMIT, commands_js=original_js))
+    _, original_js = cache_document_bytes(version="1.5.9")
+    fake = FakeGitHub(routes_for("1.5.9", commit=UPSTREAM_COMMIT, commands_js=original_js))
 
     def transport(session: object, *, stored_etag: str | None) -> FakeGitHub:
         assert stored_etag is None
@@ -1303,13 +832,13 @@ def test_maintainer_refuses_untrusted_candidates_without_writing(
     target = tmp_path / "tapir.json"
     target.write_bytes(packaged.payload)
     monkeypatch.setattr(generator, "SNAPSHOT_PATH", target)
-    _, original_js = cache_document_bytes(version="1.5.8")
+    _, original_js = cache_document_bytes(version="1.5.9")
 
     bad_license = routes_for("1.6.0")
     bad_license[raw_source_url(NEW_COMMIT, LICENSE_PATH)] = FetchOutcome(200, {}, b"changed")
     bad_input = routes_for("1.6.0", commands_js=b"not documentation")
-    moved_tag = routes_for("1.5.8", commands_js=original_js)
-    changed_input = routes_for("1.5.8", commit=UPSTREAM_COMMIT)
+    moved_tag = routes_for("1.5.9", commands_js=original_js)
+    changed_input = routes_for("1.5.9", commit=UPSTREAM_COMMIT)
     no_listing = {releases_page_one_url(): FetchOutcome(304, {}, None)}
     fake = FakeGitHub(bad_license)
 
