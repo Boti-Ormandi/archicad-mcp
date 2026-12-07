@@ -189,28 +189,19 @@ jobs:
             --dist-dir dist \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Verify dependency lock
-        run: uv lock --check
-
-      - name: Sync frozen release-quality dependencies
-        run: uv sync --frozen --all-extras --dev
-
-      - name: Lint source and release tooling
-        run: uv run ruff check src tests scripts
-
-      - name: Check source and release tooling formatting
-        run: uv run ruff format --check src tests scripts
-
-      - name: Type check product source
-        run: uv run mypy src
-
-      - name: Type check release tooling
-        run: uv run mypy --explicit-package-bases scripts/verify_release_artifacts.py scripts/release_operations.py tests/unit/test_release_artifacts.py tests/unit/test_release_operations.py
-
-      - name: Run non-integration tests
+      - name: Quality for a new build
+        if: steps.existing.outputs.found != 'true'
+        shell: bash
         env:
           ARCHICAD_MCP_OFFLINE: "1"
-        run: uv run pytest -q -m "not integration"
+          MYPYPATH: src
+        run: |
+          uv lock --check
+          uv sync --frozen --all-extras --dev
+          uv run --no-sync ruff check src tests scripts
+          uv run --no-sync ruff format --check src tests scripts
+          uv run --no-sync mypy --explicit-package-bases src scripts
+          uv run --no-sync pytest -q -m "not integration"
 
       - name: Recheck production source immediately before building
         if: steps.existing.outputs.found != 'true' && steps.source.outputs.release_kind == 'production'
@@ -252,6 +243,7 @@ jobs:
           python scripts/verify_release_artifacts.py "${args[@]}"
 
       - name: Check distribution descriptions
+        if: steps.existing.outputs.found != 'true'
         run: twine check --strict dist/*
 
       - name: Upload the immutable release artifact set once
@@ -342,144 +334,10 @@ jobs:
           actual="$(awk -F= '$1 == "artifact_set_sha256" { value=$2 } END { print value }' "$GITHUB_OUTPUT")"
           test "$actual" = "$EXPECTED_ARTIFACT_SET"
 
-      - name: Install the wheel in a clean external environment
+      - name: Smoke installed artifacts offline
         env:
-          WHEEL_NAME: ${{ steps.verify.outputs.wheel }}
-        run: |
-          set -euo pipefail
-          uv lock --check
-
-          venv_dir="$RUNNER_TEMP/archicad-mcp-release-venv"
-          requirements="$RUNNER_TEMP/archicad-mcp-runtime.txt"
-          wheelhouse="$RUNNER_TEMP/archicad-mcp-runtime-wheels"
-          smoke_cwd="$RUNNER_TEMP/archicad-mcp-release-cwd"
-          mkdir "$wheelhouse" "$smoke_cwd"
-
-          uv export --frozen --no-dev --no-emit-project --format requirements.txt --output-file "$requirements"
-          python -m pip download --disable-pip-version-check --require-hashes --only-binary=:all: --dest "$wheelhouse" --requirement "$requirements"
-          uv venv "$venv_dir" --python "$(command -v python)" --offline
-          uv pip sync --python "$venv_dir/bin/python" --offline --no-index --find-links "$wheelhouse" --require-hashes "$requirements"
-          uv pip install --python "$venv_dir/bin/python" --offline --no-deps "$GITHUB_WORKSPACE/dist/$WHEEL_NAME"
-
-          {
-            printf 'SMOKE_PYTHON=%s\n' "$venv_dir/bin/python"
-            printf 'SMOKE_CONSOLE=%s\n' "$venv_dir/bin/archicad-mcp"
-            printf 'SMOKE_CWD=%s\n' "$smoke_cwd"
-            printf 'SMOKE_EXPECTED_VERSION=%s\n' "${{ needs.build.outputs.version }}"
-          } >> "$GITHUB_ENV"
-
-      - name: Smoke installed package, command, and offline doctor
-        env:
-          ARCHICAD_MCP_OFFLINE: "1"
-          PYTHONNOUSERSITE: "1"
-          PYTHONSAFEPATH: "1"
-        run: |
-          set -euo pipefail
-          cd "$SMOKE_CWD"
-
-          "$SMOKE_PYTHON" - <<'PY'
-          import os
-          import sys
-          from importlib.metadata import distribution
-          from pathlib import Path
-
-          import archicad_mcp
-
-          installed = distribution("archicad-mcp")
-          assert installed.version == os.environ["SMOKE_EXPECTED_VERSION"]
-          prefix = Path(sys.prefix).resolve()
-          module_path = Path(archicad_mcp.__file__).resolve()
-          assert module_path.is_relative_to(prefix), (module_path, prefix)
-          scripts = [
-              (entry.name, entry.value)
-              for entry in installed.entry_points
-              if entry.group == "console_scripts"
-          ]
-          assert scripts == [("archicad-mcp", "archicad_mcp.cli:main")], scripts
-          PY
-
-          "$SMOKE_CONSOLE" --help >/dev/null
-          version_output="$("$SMOKE_CONSOLE" --version)"
-          test "$version_output" = "archicad-mcp $SMOKE_EXPECTED_VERSION"
-
-          doctor_json="$("$SMOKE_CONSOLE" doctor --json)"
-          DOCTOR_JSON="$doctor_json" "$SMOKE_PYTHON" - <<'PY'
-          import json
-          import os
-
-          payload = json.loads(os.environ["DOCTOR_JSON"])
-          codes = {check["code"] for check in payload["checks"]}
-          assert payload["status"] == "warning"
-          assert {"PACKAGE_IMPORT_OK", "SCHEMA_READ_OK", "ARCHICAD_NOT_FOUND"} <= codes
-          PY
-
-          status_json="$($SMOKE_CONSOLE schemas status --json)"
-          STATUS_JSON="$status_json" "$SMOKE_PYTHON" - <<'PY'
-          import json
-          import os
-
-          payload = json.loads(os.environ["STATUS_JSON"])
-          assert isinstance(payload, dict) and bool(payload), payload
-          PY
-
-      - name: Smoke modern stdio initialization and exact tool catalog
-        env:
-          ARCHICAD_MCP_OFFLINE: "1"
-          PYTHONNOUSERSITE: "1"
-          PYTHONSAFEPATH: "1"
-        run: |
-          set -euo pipefail
-          cd "$SMOKE_CWD"
-
-          "$SMOKE_PYTHON" - <<'PY'
-          import asyncio
-          import os
-
-          from mcp.client import Client
-          from mcp.client.stdio import StdioServerParameters, stdio_client
-
-          EXPECTED_TOOLS = {
-              "list_instances",
-              "get_docs",
-              "get_properties",
-              "execute_script",
-          }
-
-
-          async def main() -> None:
-              child_env = {
-                  "ARCHICAD_MCP_OFFLINE": "1",
-                  "HOME": os.environ["HOME"],
-                  "PATH": os.environ["PATH"],
-                  "PYTHONPATH": "",
-                  "PYTHONNOUSERSITE": "1",
-                  "PYTHONSAFEPATH": "1",
-              }
-              parameters = StdioServerParameters(
-                  command=os.environ["SMOKE_CONSOLE"],
-                  cwd=os.environ["SMOKE_CWD"],
-                  env=child_env,
-              )
-              async with Client(
-                  stdio_client(parameters),
-                  read_timeout_seconds=30,
-              ) as client:
-                  assert client.protocol_version
-                  tools = await client.list_tools()
-                  assert len(tools.tools) == 4
-                  assert {tool.name for tool in tools.tools} == EXPECTED_TOOLS
-
-                  docs = await client.call_tool("get_docs")
-                  assert not docs.is_error
-                  assert docs.structured_content is not None
-                  assert docs.structured_content["provider_counts"] == {
-                      "native": 73,
-                      "tapir": 236,
-                  }
-
-
-          asyncio.run(main())
-          PY
+          VERSION: ${{ needs.build.outputs.version }}
+        run: python scripts/smoke_installed.py --dist-dir dist --version "$VERSION"
 
   publish-testpypi:
     if: needs.build.outputs.release_kind == 'testpypi'
@@ -633,6 +491,22 @@ jobs:
             --sdist "${{ steps.verify.outputs.sdist }}" \
             --publish-dir publish-dist \
             --github-output "$GITHUB_OUTPUT"
+
+      - name: Require latest Tapir before the first production upload
+        if: steps.plan.outputs.publish_needed == 'true'
+        shell: bash
+        env:
+          MISSING_COUNT: ${{ steps.plan.outputs.missing_count }}
+        run: |
+          case "$MISSING_COUNT" in
+            1) echo "Completing an already started exact artifact publication." ;;
+            2)
+              python -m pip install --disable-pip-version-check "uv==$UV_VERSION"
+              uv sync --frozen --no-dev --no-install-project
+              PYTHONPATH="$GITHUB_WORKSPACE/src" uv run --no-sync python scripts/generate_tapir_snapshot.py check --latest
+              ;;
+            *) echo "Unexpected publication plan." >&2; exit 1 ;;
+          esac
 
       - name: Reverify current tag and master immediately before publication
         run: |
