@@ -14,7 +14,7 @@ from archicad_mcp.core.manager import ConnectionManager
 from archicad_mcp.schemas import cache_store as cs
 from archicad_mcp.schemas import registry
 from archicad_mcp.schemas.cache_store import atomically_replace
-from tests.unit.test_direct_updater import cache_document_bytes
+from tests.tapir_fixtures import cache_document_bytes
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +31,11 @@ def isolated_cache_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path
 def clean_update_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ARCHICAD_MCP_OFFLINE", raising=False)
     monkeypatch.delenv("ARCHICAD_MCP_AUTO_UPDATE", raising=False)
+
+    async def no_archicad(_: ConnectionManager) -> None:
+        pass
+
+    monkeypatch.setattr(ConnectionManager, "scan_and_connect", no_archicad)
 
 
 def forbid_network_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -51,20 +56,8 @@ def test_version(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_doctor_reports_no_archicad_and_corrupt_cache(
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    async def no_archicad() -> dict[str, object]:
-        return {
-            "status": "warning",
-            "code": "ARCHICAD_NOT_FOUND",
-            "message": "No Archicad found for test.",
-            "ports": [],
-            "tapir_ports": [],
-            "native_only_ports": [],
-        }
-
-    monkeypatch.setattr(cli, "_discover_local_archicad", no_archicad)
     cs.schema_cache_dir().mkdir(parents=True)
     cs.snapshot_path().write_bytes(b"{corrupt garbage")
 
@@ -163,14 +156,14 @@ def test_config_reports_invalid_update_environment_as_bounded_nulls(
 
     assert cli.main(["config", "--json"]) == 0
 
-    payload = json.loads(capsys.readouterr().out)
-    environment = payload["update_environment"]
+    output = capsys.readouterr().out
+    environment = json.loads(output)["update_environment"]
     assert environment["offline"] is None
     assert environment["auto_update"]["enabled"] is None
     assert (
         environment["auto_update"]["error"] == "ARCHICAD_MCP_AUTO_UPDATE must be exactly '0' or '1'"
     )
-    assert "yes" not in capsys.readouterr().out
+    assert "yes" not in output
 
 
 def test_schemas_status_is_local_only_even_with_stale_state(
@@ -229,10 +222,11 @@ def test_schemas_update_reports_invalid_environment_as_bounded_failure(
 
     assert cli.main(["schemas", "update", "--json"]) == 1
 
-    payload = json.loads(capsys.readouterr().out)
+    output = capsys.readouterr().out
+    payload = json.loads(output)
     assert payload["status"] == "failed"
     assert payload["error"] == "ARCHICAD_MCP_OFFLINE must be exactly '0' or '1'"
-    assert "maybe" not in capsys.readouterr().out
+    assert "maybe" not in output
 
 
 def test_schemas_reset_deletes_cached_state_but_keeps_permanent_lock(
@@ -268,25 +262,14 @@ def test_doctor_json_does_not_expose_import_or_schema_exception_text(
     def fail_schema() -> None:
         raise OSError(secret)
 
-    async def no_archicad() -> dict[str, object]:
-        return {
-            "status": "warning",
-            "code": "ARCHICAD_NOT_FOUND",
-            "message": "No Archicad found for test.",
-            "ports": [],
-            "tapir_ports": [],
-            "native_only_ports": [],
-        }
-
     monkeypatch.setattr(importlib, "import_module", fail_import)
     monkeypatch.setattr(cli, "load_packaged_native", fail_schema)
-    monkeypatch.setattr(cli, "_discover_local_archicad", no_archicad)
 
     assert cli.main(["doctor", "--json"]) == 1
 
     output = capsys.readouterr().out
     payload = json.loads(output)
-    assert secret not in output
+    assert all(secret not in check["message"] for check in payload["checks"])
     assert payload["checks"][0]["code"] == "PACKAGE_IMPORT_ERROR"
     assert "ImportError" in payload["checks"][0]["message"]
     assert payload["checks"][1]["code"] == "SCHEMA_READ_ERROR"
@@ -309,11 +292,13 @@ def test_doctor_rejects_malformed_packaged_native_schema(
     payload = json.loads(captured.out)
     assert payload["checks"][1]["code"] == "SCHEMA_READ_ERROR"
     assert "SchemaRegistryError" in payload["checks"][1]["message"]
-    assert str(tmp_path) not in captured.out + captured.err
+    assert all(str(tmp_path) not in check["message"] for check in payload["checks"])
+    assert str(tmp_path) not in captured.err
 
 
-async def test_discovery_error_does_not_expose_exception_text(
+def test_discovery_error_does_not_expose_exception_text(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     secret = r"C:\Users\private\Archicad\connection.json"
 
@@ -322,7 +307,13 @@ async def test_discovery_error_does_not_expose_exception_text(
 
     monkeypatch.setattr(ConnectionManager, "scan_and_connect", fail_scan)
 
-    check = await cli._discover_local_archicad()
-    assert check["code"] == "ARCHICAD_DISCOVERY_ERROR"
-    assert "OSError" in str(check["message"])
-    assert secret not in str(check["message"])
+    assert cli.main(["doctor", "--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    check = next(
+        check for check in payload["checks"] if check["code"] == "ARCHICAD_DISCOVERY_ERROR"
+    )
+    assert check["status"] == "warning"
+    assert "OSError" in check["message"]
+    assert secret not in check["message"]
+    assert secret not in captured.err

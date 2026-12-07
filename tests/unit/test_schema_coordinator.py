@@ -17,7 +17,7 @@ from archicad_mcp.core.manager import ConnectionManager
 from archicad_mcp.schemas import cache_store as cs
 from archicad_mcp.schemas import updater as upd
 from archicad_mcp.schemas.github_release import FetchOutcome
-from tests.unit.test_direct_updater import FakeGitHub, cache_document_bytes, routes_for, source_js
+from tests.tapir_fixtures import FakeGitHub, cache_document_bytes, routes_for, source_js
 
 
 @pytest.fixture(autouse=True)

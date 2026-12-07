@@ -19,7 +19,7 @@ from archicad_mcp.core.manager import ConnectionManager
 from archicad_mcp.schemas import updater as upd
 from archicad_mcp.schemas.github_release import FetchOutcome
 from tests.loopback import loopback
-from tests.unit.test_direct_updater import FakeGitHub, routes_for
+from tests.tapir_fixtures import FakeGitHub, routes_for
 
 
 async def _no_archicad_scan(_: ConnectionManager) -> None:

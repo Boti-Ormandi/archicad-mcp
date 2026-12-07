@@ -8,6 +8,7 @@ import os
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from importlib.resources import files
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from archicad_mcp.schemas import cache_store as cs
-from tests.unit.test_direct_updater import cache_document_bytes
+from tests.tapir_fixtures import cache_document_bytes
 
 
 @pytest.fixture()
@@ -111,29 +112,41 @@ def test_native_lock_is_cross_process_exclusive_and_permanent(cache_env: Path) -
     payload, _ = cache_document_bytes(version="2.0.0")
     cs.atomically_replace(cs.snapshot_path(), payload)
     cs.store_check_state(cs.CheckState(last_outcome="current"))
+    ready = cache_env / "child-ready"
     child_code = """
 import sys
+from pathlib import Path
 from archicad_mcp.schemas import cache_store as cs
 lock = cs.acquire_cache_lock(timeout=30)
-print('held', flush=True)
-sys.stdin.readline()
-cs.release_cache_lock(lock)
+try:
+    Path(sys.argv[1]).touch()
+    sys.stdin.readline()
+finally:
+    cs.release_cache_lock(lock)
 """
     with subprocess.Popen(
-        [sys.executable, "-c", child_code],
+        [sys.executable, "-c", child_code, str(ready)],
         stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
         text=True,
     ) as child:
         try:
-            assert child.stdout is not None and child.stdin is not None
-            assert child.stdout.readline().strip() == "held"
+            deadline = time.monotonic() + 30
+            while not ready.exists():
+                assert child.poll() is None, "lock holder exited before acquiring the lock"
+                assert time.monotonic() < deadline, "lock holder did not acquire the lock"
+                time.sleep(0.01)
+            assert child.poll() is None
             assert cs.try_acquire_cache_lock() is None
             assert cs.cache_lock_path().exists()
         finally:
             if child.stdin is not None:
                 child.stdin.close()
-            assert child.wait(timeout=30) == 0
+            try:
+                assert child.wait(timeout=30) == 0
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+                pytest.fail("lock holder did not exit after EOF")
 
     lock = cs.acquire_cache_lock(timeout=5.0)
     try:

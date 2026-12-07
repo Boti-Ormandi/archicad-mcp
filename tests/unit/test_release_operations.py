@@ -578,13 +578,16 @@ def test_workflow_preserves_environments_oidc_concurrency_and_exact_artifact_reu
     assert "steps.existing.outputs.found != 'true'" in workflow
 
 
-@pytest.mark.parametrize("corruption", ["multiple", "digest", "head", "expired"])
+@pytest.mark.parametrize("corruption", ["multiple", "digest", "head", "expired", "traversal"])
 def test_run_artifact_reuse_fails_closed_on_ambiguous_or_mismatched_state(
     fake_api: RunningFakeApi,
     tmp_path: Path,
     corruption: str,
 ) -> None:
-    archive = _artifact_zip({_WHEEL: b"wheel", _SDIST: b"sdist"})
+    files = {_WHEEL: b"wheel", _SDIST: b"sdist"}
+    if corruption == "traversal":
+        files["../escape.whl"] = b"unsafe"
+    archive = _artifact_zip(files)
     record = _artifact_record(archive)
     if corruption == "multiple":
         fake_api.state.artifact_records = [record, _artifact_record(archive, artifact_id=8)]
@@ -593,7 +596,7 @@ def test_run_artifact_reuse_fails_closed_on_ambiguous_or_mismatched_state(
             record["digest"] = f"sha256:{'0' * 64}"
         elif corruption == "head":
             record["workflow_run"] = {"id": _RUN_ID, "head_sha": "b" * 40}
-        else:
+        elif corruption == "expired":
             record["expired"] = True
         fake_api.state.artifact_records = [record]
     fake_api.state.artifact_zip = archive
@@ -609,6 +612,9 @@ def test_run_artifact_reuse_fails_closed_on_ambiguous_or_mismatched_state(
             dist_dir=tmp_path / "dist",
             github_output=tmp_path / "output",
         )
+    assert not (tmp_path / "dist").exists()
+    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "escape.whl").exists()
 
 
 def _write_dist(tmp_path: Path) -> Path:
@@ -706,11 +712,15 @@ def test_complete_index_needs_no_publish_directory(
     assert not publish.exists()
 
 
-@pytest.mark.parametrize("mismatch", ["digest", "unexpected", "type"])
+@pytest.mark.parametrize(
+    ("mismatch", "require_complete"),
+    [("digest", False), ("unexpected", False), ("type", True), ("duplicate", True)],
+)
 def test_index_mismatch_fails_closed_without_retrying(
     fake_api: RunningFakeApi,
     tmp_path: Path,
     mismatch: str,
+    require_complete: bool,
 ) -> None:
     dist = _write_dist(tmp_path)
     record = _index_file(dist / _WHEEL, "bdist_wheel")
@@ -718,9 +728,10 @@ def test_index_mismatch_fails_closed_without_retrying(
         record["digests"] = {"sha256": "0" * 64}
     elif mismatch == "unexpected":
         record["filename"] = "unexpected.whl"
-    else:
+    elif mismatch == "type":
         record["packagetype"] = "sdist"
-    fake_api.state.index_sequences = [[record]]
+    fake_api.state.index_sequences = [[record, record] if mismatch == "duplicate" else [record]]
+    publish = tmp_path / "publish"
     sleeps: list[float] = []
 
     with pytest.raises(ReleaseOperationError):
@@ -732,13 +743,14 @@ def test_index_mismatch_fails_closed_without_retrying(
             dist_dir=dist,
             wheel_name=_WHEEL,
             sdist_name=_SDIST,
-            publish_dir=None,
-            require_complete=True,
+            publish_dir=publish,
+            require_complete=require_complete,
             attempts=13,
             retry_delay=10,
             sleeper=sleeps.append,
         )
 
+    assert not publish.exists()
     assert fake_api.state.index_reads == 1
     assert sleeps == []
 

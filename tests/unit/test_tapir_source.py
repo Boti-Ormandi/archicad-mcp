@@ -9,7 +9,7 @@ import pytest
 
 from archicad_mcp.schemas import tapir_source as ts
 from archicad_mcp.schemas.github_release import ObservedAssets
-from tests.unit.test_direct_updater import LICENSE_BYTES, VERSION_COMMAND, full_command
+from tests.tapir_fixtures import LICENSE_BYTES, VERSION_COMMAND, full_command
 
 COMMIT = "a" * 40
 COMMON = b'var gSchemaDefinitions = {"ElementType":{"enum":["Wall"]},"A/B":{"type":"number"}};'
