@@ -156,14 +156,33 @@ def current_pr(number: int, base: str, blob: str, head: str) -> dict[str, Any]:
 
 
 def required_checks(head: str) -> dict[str, dict[str, Any]]:
-    pages = api(f"commits/{head}/check-runs?filter=latest&per_page=100", "--paginate", "--slurp")
+    pages = api(f"commits/{head}/check-suites?app_id=15368&per_page=100", "--paginate", "--slurp")
+    suites = [suite for page in pages for suite in page["check_suites"]]
+    if not suites:
+        return {}
+    require(
+        all(suite["app"]["id"] == 15368 and suite["head_sha"] == head for suite in suites),
+        "unexpected CI suite",
+    )
+    # Reopening a PR creates a new suite on the same head; older suites remain visible.
+    latest = max(suites, key=lambda suite: (suite["created_at"], suite["id"]))
+    suite_id = latest["id"]
+    pages = api(
+        f"check-suites/{suite_id}/check-runs?filter=latest&per_page=100", "--paginate", "--slurp"
+    )
     checks: dict[str, dict[str, Any]] = {}
     for page in pages:
         for check in page["check_runs"]:
             name = check["name"]
-            if name not in CHECKS or check["app"]["id"] != 15368:
+            if name not in CHECKS:
                 continue
-            require(name not in checks and check["head_sha"] == head, "ambiguous CI checks")
+            require(
+                name not in checks
+                and check["head_sha"] == head
+                and check["app"]["id"] == 15368
+                and check["check_suite"]["id"] == suite_id,
+                "ambiguous CI checks",
+            )
             checks[name] = check
     return checks
 
