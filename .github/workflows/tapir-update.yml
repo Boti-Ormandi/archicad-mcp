@@ -1,0 +1,94 @@
+name: Update packaged Tapir
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  actions: read
+
+concurrency:
+  group: tapir-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.repository == 'Boti-Ormandi/archicad-mcp' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - name: Generate the highest stable snapshot
+        id: candidate
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: |
+          python -m pip install --disable-pip-version-check "uv==0.12.5"
+          uv sync --frozen --no-dev --no-install-project
+          uv run --no-sync python scripts/generate_tapir_snapshot.py update
+          python scripts/tapir_update_pr.py prepare
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          app-id: ${{ vars.TAPIR_UPDATE_APP_ID }}
+          private-key: ${{ secrets.TAPIR_UPDATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-checks: read
+
+      - name: Propose or reuse the snapshot-only PR
+        id: proposal
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          BASE: ${{ steps.candidate.outputs.base }}
+          BLOB: ${{ steps.candidate.outputs.blob }}
+        run: python scripts/tapir_update_pr.py propose
+
+      - name: Wait for independent required CI
+        if: steps.proposal.outputs.pr != ''
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ steps.candidate.outputs.base }}
+          BLOB: ${{ steps.candidate.outputs.blob }}
+          PR: ${{ steps.proposal.outputs.pr }}
+          HEAD_SHA: ${{ steps.proposal.outputs.head }}
+          PREVIOUS_RUNS: ${{ steps.proposal.outputs.previous_runs }}
+        run: python scripts/tapir_update_pr.py wait
+
+      - name: Independently recheck freshness before merge
+        if: steps.proposal.outputs.pr != ''
+        env:
+          BASE: ${{ steps.candidate.outputs.base }}
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: |
+          git cat-file blob "$BASE:src/archicad_mcp/schemas/tapir.json" > "$RUNNER_TEMP/tapir-base.json"
+          uv run --no-sync python scripts/generate_tapir_snapshot.py check --latest --base "$RUNNER_TEMP/tapir-base.json"
+
+      - name: Merge the exact validated head
+        if: steps.proposal.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          BASE: ${{ steps.candidate.outputs.base }}
+          BLOB: ${{ steps.candidate.outputs.blob }}
+          PR: ${{ steps.proposal.outputs.pr }}
+          HEAD_SHA: ${{ steps.proposal.outputs.head }}
+          VERIFIED_JOBS: ${{ steps.ci.outputs.jobs }}
+        run: python scripts/tapir_update_pr.py merge

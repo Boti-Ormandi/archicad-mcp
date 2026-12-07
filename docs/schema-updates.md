@@ -40,6 +40,10 @@ The cache, check state, and persistent lock live under the operating system's us
 
 The tracked snapshot is the sole version, commit, and input-hash pin. The maintainer tool uses the same bounded GitHub acquisition, license verification, transform, and registry validation as the runtime updater, without touching the runtime cache.
 
+The **Update packaged Tapir** workflow checks the highest stable release daily (04:17 UTC). It generates from current `master`, proposes only the changed Tapir snapshot using a repository-scoped GitHub App, and waits for all four required CI jobs on the exact PR head and base. CI independently reproduces the highest release and validates monotonicity against the base. The updater acquires the highest stable release again immediately before requesting a squash merge guarded by the exact head SHA. Routine successful updates need no human approval. Repository-wide auto-merge is not enabled; an unsuccessful check or changed head, base, or upstream release leaves the PR unmerged.
+
+A superseded verified bot PR is retired; an unchanged bot candidate with failed CI is closed and reopened once on the next run to request fresh checks. If generation fails, the last good packaged baseline remains in place. If the workflow is delayed, disabled after inactivity, or fails, inspect the Actions run, re-enable the schedule if needed, and dispatch from `master` with `gh workflow run tapir-update.yml --ref master`. Do not bypass required checks or manually merge an outdated candidate. A branch left after an interrupted push/PR operation or failed guarded cleanup needs inspection before deletion.
+
 From the repository root:
 
 ```bash

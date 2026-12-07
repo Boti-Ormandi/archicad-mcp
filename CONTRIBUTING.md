@@ -56,7 +56,7 @@ When changing script execution documentation or tool metadata, keep the safety, 
 
 The packaged files under `src/archicad_mcp/schemas/` are release-owned snapshots. Ordinary source changes must not regenerate or edit them. Do not add a repository submodule or a user-side schema generation step.
 
-A deliberate Tapir baseline update must use the pinned upstream files and deterministic generator described in [docs/schema-updates.md](docs/schema-updates.md). Review the provenance constants, generated diff, licensing, registry validation, and protocol tests together.
+The daily **Update packaged Tapir** workflow maintains the highest stable Tapir baseline through a snapshot-only PR, independent required CI, a final freshness check, and an exact-head squash merge. No manual download, Python version pin edit, or routine approval is needed. See [docs/schema-updates.md](docs/schema-updates.md) for generator commands, provenance and license validation, and failure recovery. A changed upstream license or generation contract needs separate review. If the automatic check is delayed or fails, inspect its Actions run and dispatch it from `master` if appropriate; do not bypass its checks.
 
 ## Pull requests
 
