@@ -76,10 +76,10 @@ from archicad_mcp.schemas.tapir_source import (
     PROVIDER_IDENTITY,
     TapirSnapshotIdentity,
     TapirSnapshotMetadataError,
+    TapirSourceError,
     identity_from_metadata,
     load_packaged_identity,
-    load_tapir_identity,
-    serialize_tapir_snapshot,
+    serialize_validated_tapir_snapshot,
     sha256_hex,
     snapshot_metadata,
     transform_inputs,
@@ -468,15 +468,20 @@ async def _drain_abandon(lease: CacheLease | None) -> None:
 
 
 def _failure_outcome(exc: Exception) -> UpdateOutcome:
-    """Map one ordinary attempt exception to a bounded stable outcome."""
+    """Use fixed reasons from the failing boundary, never exception text."""
 
-    code = getattr(exc, "code", None)
-    if (
-        type(code) is str
-        and 0 < len(code) <= 256
-        and all(0x20 <= ord(character) < 0x7F for character in code)
+    if isinstance(
+        exc,
+        (
+            GitHubReleaseError,
+            TapirSourceError,
+            TapirSnapshotMetadataError,
+            SchemaRegistryError,
+            CacheStoreError,
+            SemverValidationError,
+        ),
     ):
-        return UpdateOutcome("failed", code)
+        return UpdateOutcome("failed", exc.code)
     return UpdateOutcome("failed", "internal-error")
 
 
@@ -625,11 +630,10 @@ async def _complete_attempt(
     it, and 304 keeps it.
     """
 
-    candidate_payload: bytes | None = None
-    candidate_identity: TapirSnapshotIdentity | None = None
+    candidate: _ValidatedCandidate | None = None
     pre_read: CacheSnapshotResult | None = None
     if acquisition is not None:
-        candidate_payload, candidate_identity = _build_candidate_payload(acquisition)
+        candidate = _build_candidate(acquisition)
         # Cancellation checkpoint after synchronous transform/registry work.
         await asyncio.sleep(0)
         _assert_attempt_budget(deadline)
@@ -637,7 +641,7 @@ async def _complete_attempt(
     lock = await _acquire_lock_bounded(min(STATE_LOCK_TIMEOUT_SECONDS, _remaining_budget(deadline)))
     outcome_status: UpdateStatus = "current"
     error: str | None = None
-    accepted_payload: bytes | None = None
+    accepted_snapshot: ProviderSnapshot | None = None
     try:
         fresh = load_check_state()
         _require_active_lease(fresh, lease)
@@ -655,21 +659,19 @@ async def _complete_attempt(
             if validated_sha is not None and _snapshot_bytes_sha256() != validated_sha:
                 outcome_status = "failed"
                 error = "cache-concurrent-change"
-            elif candidate_identity is None or candidate_payload is None:
-                outcome_status = "failed"
-                error = "candidate-unavailable"
             else:
+                assert candidate is not None
                 decision = decide_acceptance(
-                    candidate_version=candidate_identity.version,
-                    candidate_commit=candidate_identity.upstream_commit,
-                    candidate_source_sha256=candidate_identity.source_sha256,
-                    candidate_input_hashes=dict(candidate_identity.input_hashes),
+                    candidate_version=candidate.identity.version,
+                    candidate_commit=candidate.identity.upstream_commit,
+                    candidate_source_sha256=candidate.identity.source_sha256,
+                    candidate_input_hashes=dict(candidate.identity.input_hashes),
                     packaged=packaged.identity,
                     cache=_cached_identity(pre_read),
                 )
-                outcome_status, error = _apply_decision(decision.decision, candidate_payload)
+                outcome_status, error = _apply_decision(decision.decision, candidate.payload)
                 if outcome_status == "updated":
-                    accepted_payload = candidate_payload
+                    accepted_snapshot = candidate.snapshot
         # A fresh page-one ETag persists only for successfully processed
         # terminal 200 results; 304 and local failures retain the prior value.
         if acquisition is None or not _terminal_200_status(outcome_status):
@@ -686,11 +688,13 @@ async def _complete_attempt(
             )
         )
     finally:
-        release_cache_lock(lock)
-    if outcome_status == "updated" and accepted_payload is not None and on_accepted:
-        published = snapshot_from_payload(accepted_payload)
-        if published is not None:
-            on_accepted(published)
+        try:
+            release_cache_lock(lock)
+        finally:
+            # Once committed, publish the validated snapshot even if check-state
+            # bookkeeping failed. Never roll back valid newer bytes.
+            if accepted_snapshot is not None and on_accepted is not None:
+                on_accepted(accepted_snapshot)
     return UpdateOutcome(outcome_status, error)
 
 
@@ -751,9 +755,14 @@ def _candidate_metadata(acquisition: TapirReleaseAcquisition) -> dict[str, Any]:
     )
 
 
-def _build_candidate_payload(
-    acquisition: TapirReleaseAcquisition,
-) -> tuple[bytes, TapirSnapshotIdentity]:
+@dataclass(frozen=True, slots=True)
+class _ValidatedCandidate:
+    payload: bytes
+    identity: TapirSnapshotIdentity
+    snapshot: ProviderSnapshot
+
+
+def _build_candidate(acquisition: TapirReleaseAcquisition) -> _ValidatedCandidate:
     """Transform, validate, and serialize one candidate into canonical bytes."""
 
     verify_license_identity(acquisition.license_bytes, PINNED_LICENSE_SHA256)
@@ -762,9 +771,9 @@ def _build_candidate_payload(
         acquisition.common_schema_definitions,
         metadata=_candidate_metadata(acquisition),
     )
-    payload = serialize_tapir_snapshot(document)
+    payload, snapshot = serialize_validated_tapir_snapshot(document)
     metadata = cast(dict[str, Any], document["_metadata"])
-    return payload, identity_from_metadata(metadata, payload)
+    return _ValidatedCandidate(payload, identity_from_metadata(metadata, payload), snapshot)
 
 
 def identity_of_cached(cached: CachedSnapshot) -> TapirSnapshotIdentity:
@@ -783,28 +792,6 @@ def identity_of_cached(cached: CachedSnapshot) -> TapirSnapshotIdentity:
         observed_majors=tuple(cached.observed_majors),
         observed_platforms=tuple(cached.observed_platforms),
     )
-
-
-def snapshot_from_payload(payload: bytes) -> ProviderSnapshot | None:
-    """Rebuild one immutable registry snapshot from accepted canonical bytes."""
-
-    try:
-        provider_version, provenance, identity = load_tapir_identity(payload)
-        if identity.distribution != CACHE_DISTRIBUTION:
-            raise TapirSnapshotMetadataError("unexpected_tapir_distribution")
-        return load_provider_snapshot(
-            payload,
-            provider=PROVIDER_IDENTITY,
-            provider_version=provider_version,
-            distribution=f"{CACHE_DISTRIBUTION} {CACHE_SNAPSHOT_RELATIVE_PATH}",
-            provenance=provenance,
-        )
-    except (
-        TapirSnapshotMetadataError,
-        SemverValidationError,
-        SchemaRegistryError,
-    ):
-        return None
 
 
 def schemas_status(
@@ -933,5 +920,4 @@ __all__ = [
     "reset_schema_cache",
     "run_update_check",
     "schemas_status",
-    "snapshot_from_payload",
 ]

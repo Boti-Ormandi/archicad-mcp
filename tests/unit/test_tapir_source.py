@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -194,46 +195,36 @@ def test_command_envelope_accepts_documented_whitespace() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "expected_code", "extract_refuses"),
+    ("text", "expected_code"),
     [
-        pytest.param('{"a": 1, "a": 2}', "duplicate-json-key:", True, id="duplicate-top-level"),
+        pytest.param('{"a": 1, "a": 2}', "duplicate-json-key", id="duplicate-top-level"),
         pytest.param(
             '{"outer": {"b": 1, "b": 0}}',
-            "duplicate-json-key:",
-            True,
+            "duplicate-json-key",
             id="duplicate-nested",
         ),
-        pytest.param("[NaN]", "forbidden-constant:NaN", True, id="nan"),
-        pytest.param("[Infinity]", "forbidden-constant:Infinity", True, id="infinity"),
-        pytest.param("[-Infinity]", "forbidden-constant:-Infinity", True, id="negative-infinity"),
-        pytest.param("{", "malformed-json", True, id="truncated-object"),
+        pytest.param("[NaN]", "forbidden-constant:NaN", id="nan"),
+        pytest.param("[Infinity]", "forbidden-constant:Infinity", id="infinity"),
+        pytest.param("[-Infinity]", "forbidden-constant:-Infinity", id="negative-infinity"),
+        pytest.param("{", "malformed-json", id="truncated-object"),
         pytest.param(
             '{"n": 9007199254740992}',
             "integer-out-of-range",
-            True,
             id="integer-beyond-safe-range",
         ),
         pytest.param(
             '{"n": ' + "1" * 129 + "}",
             "numeric-literal-too-long",
-            True,
             id="integer-token-bound",
         ),
         pytest.param(
             '{"n": 0.' + "0" * 129 + "}",
             "numeric-literal-too-long",
-            True,
             id="float-token-bound",
         ),
-        # Nonintegral floats survive envelope parsing as sentinels and are
-        # refused later with command-name paths inside document assembly.
-        pytest.param('{"n": 0.5}', "nonintegral-float:", False, id="nonintegral-float"),
     ],
 )
-def test_strict_json_faults_are_refused(
-    text: str, expected_code: str, extract_refuses: bool
-) -> None:
-    del extract_refuses
+def test_strict_json_faults_are_refused(text: str, expected_code: str) -> None:
     with pytest.raises(TapirSourceError) as caught:
         strict_json_bytes(text.encode("utf-8"))
     assert caught.value.code.startswith(expected_code)
@@ -246,67 +237,55 @@ def test_strict_json_normalizes_integral_floats_and_rejects_bom() -> None:
     assert caught.value.code == "utf8-bom"
 
 
-def test_float_parsing_uses_exact_decimal_semantics() -> None:
-    # Regression: binary-float rounding must never mint integers.
-    assert strict_json_bytes(b'{"a": 1e3, "b": 1.5e2}') == {"a": 1000, "b": 150}
-    assert strict_json_bytes(b'{"a": 9007199254740991.0}') == {"a": SAFE_INTEGER_MAXIMUM}
-    with pytest.raises(TapirSourceError) as caught:
-        strict_json_bytes(b'{"a": 9007199254740992.5}')
-    assert caught.value.code.startswith("nonintegral-float:")
-    with pytest.raises(TapirSourceError) as caught:
-        strict_json_bytes(b'{"a": 9007199254740993.0}')
-    assert caught.value.code == "integer-out-of-range"
-    with pytest.raises(TapirSourceError) as caught:
-        strict_json_bytes(b'{"a": -9007199254740992.0}')
-    assert caught.value.code == "integer-out-of-range"
+@pytest.mark.parametrize("literal", ["6.283185307179587", "0.1", "5e-324"])
+def test_fractional_values_preserve_exact_wire_decimals(literal: str) -> None:
+    with localcontext() as context:
+        context.prec = 2
+        value = strict_json_bytes(literal.encode())
+    assert type(value) is float
+    assert json.loads(json.dumps(value), parse_float=Decimal) == Decimal(literal)
 
 
-def test_float_exponent_boundaries_stay_exact_or_refused() -> None:
-    with pytest.raises(TapirSourceError) as caught:
-        strict_json_bytes(b'{"a": 1e400}')
-    assert caught.value.code == "integer-out-of-range"
-    with pytest.raises(TapirSourceError) as caught:
-        strict_json_bytes(b'{"a": -1E+400}')
-    assert caught.value.code == "integer-out-of-range"
-    with pytest.raises(TapirSourceError) as caught:
-        strict_json_bytes(b'{"a": 1e309}')
-    assert caught.value.code == "integer-out-of-range"
-    with pytest.raises(TapirSourceError) as caught:
-        strict_json_bytes(b'{"a": 0.30000000000000004}')
-    assert caught.value.code.startswith("nonintegral-float:")
-    with pytest.raises(TapirSourceError):
-        strict_json_bytes(b'{"a": [2.50]}')
+@pytest.mark.parametrize(
+    ("literal", "expected"),
+    [("2.0", 2), ("1.5e2", 150), ("-0.0", 0), ("9007199254740991.0", SAFE_INTEGER_MAXIMUM)],
+)
+def test_integrals_normalize_exactly_without_decimal_context_rounding(
+    literal: str, expected: int
+) -> None:
+    with localcontext() as context:
+        context.prec = 2
+        value = strict_json_bytes(literal.encode())
+    assert type(value) is int
+    assert value == expected
+
+
+@pytest.mark.parametrize(
+    ("literal", "reason"),
+    [
+        ("9007199254740993.0", "integer-out-of-range"),
+        ("1e309", "integer-out-of-range"),
+        ("9007199254740992.5", "fractional-out-of-range"),
+        ("1.00000000000000001", "fractional-precision-loss"),
+        ("0.10000000000000001", "fractional-precision-loss"),
+        ("1e-324", "fractional-underflow"),
+        ("1e999999999999999999999", "numeric-literal-out-of-range"),
+    ],
+)
+def test_unsafe_decimal_literals_fail_closed(literal: str, reason: str) -> None:
+    with localcontext() as context:
+        context.prec = 2
+        with pytest.raises(TapirSourceError, match=f"^{reason}$"):
+            strict_json_bytes(literal.encode())
 
 
 def test_envelope_parsing_reports_labelled_structural_codes() -> None:
     with pytest.raises(TapirSourceError) as caught:
         parse_command_definitions(b'var gCommands = [{"a":1,"a":2}];')
-    assert caught.value.code == "duplicate-json-key:command_definitions.js:a"
+    assert caught.value.code == "duplicate-json-key:command_definitions.js"
     with pytest.raises(TapirSourceError) as caught:
         parse_common_schema_definitions(b'var gSchemaDefinitions = {"a":};')
     assert caught.value.code.startswith("malformed-json:common_schema_definitions.js")
-
-
-def test_document_assembly_paths_for_float_faults_match_command_names() -> None:
-    # Envelope-level normalization reports positional paths.
-    commands_js = make_commands_js(
-        [
-            {
-                "name": "Scaled",
-                "version": "1.0.0",
-                "description": "Scaled.",
-                "inputScheme": {"multipleOf": 0.5},
-                "outputScheme": None,
-            }
-        ]
-    )
-    with pytest.raises(TapirSourceError) as caught:
-        parse_command_definitions(commands_js)
-    assert caught.value.code == ("nonintegral-float:[0].commands[0].inputScheme.multipleOf:0.5")
-    raw_common = b'var gSchemaDefinitions = {"ElementType": {"enum": ["Wall"]}, "N": {"k": 1.25}};'
-    with pytest.raises(TapirSourceError) as caught:
-        parse_common_schema_definitions(raw_common)
-    assert caught.value.code.startswith("nonintegral-float:N.k")
 
 
 def test_document_assembly_requires_unique_categories_commands_and_versions() -> None:
@@ -341,7 +320,7 @@ def test_document_assembly_requires_unique_categories_commands_and_versions() ->
     ]
     with pytest.raises(TapirSourceError) as caught:
         assemble_tapir_document(duplicate_command, base_common(), cache_metadata())
-    assert caught.value.code == "duplicate-command:A"
+    assert caught.value.code == "duplicate-command"
 
 
 @pytest.mark.parametrize(
@@ -349,7 +328,7 @@ def test_document_assembly_requires_unique_categories_commands_and_versions() ->
     [
         (
             [full_command("A", "not-a-version")],
-            "invalid-command-version:A",
+            "invalid-command-version",
         ),
         ([full_command("", "1.0.0")], "command-name"),
         ([full_command("Bad Name", "1.0.0")], "command-name"),
@@ -396,7 +375,7 @@ def test_schema_shape_and_reference_faults(
         ]
         with pytest.raises(TapirSourceError) as caught:
             assemble_tapir_document([{"name": "C", "commands": commands}], common, cache_metadata())
-        assert caught.value.code.startswith("dangling-reference:")
+        assert caught.value.code.startswith("dangling-reference")
         return
     with pytest.raises(TapirSourceError) as caught:
         assemble_tapir_document([], common, cache_metadata())
@@ -414,7 +393,7 @@ def test_external_references_are_refused_without_execution() -> None:
     categories = parse_command_definitions(make_commands_js(commands))
     with pytest.raises(TapirSourceError) as caught:
         assemble_tapir_document(categories, base_common(), cache_metadata())
-    assert caught.value.code.startswith("external-reference:")
+    assert caught.value.code.startswith("external-reference")
 
 
 def test_runtime_transform_requires_get_add_on_version_output() -> None:
@@ -477,7 +456,7 @@ def test_runtime_transform_requires_get_add_on_version_output() -> None:
         ),
         pytest.param(
             commands_with_version([{"name": "C", "commands": [full_command("A", "9.9.9")]}]),
-            "command-version-above-provider:A",
+            "command-version-above-provider",
             id="command-above-provider-version",
         ),
     ],
@@ -824,7 +803,7 @@ def test_json_pointer_refs_require_one_token_with_rfc6901_escaping() -> None:
                 base_common(),
                 cache_metadata(),
             )
-        assert caught.value.code.startswith(("invalid-json-pointer:", "external-reference:"))
+        assert caught.value.code.startswith(("invalid-json-pointer", "external-reference"))
     dangling = [full_command("Ref", "1.0.0", inputScheme={"$ref": "#/Missing~1X"})]
     with pytest.raises(TapirSourceError) as caught:
         assemble_tapir_document(
@@ -832,7 +811,7 @@ def test_json_pointer_refs_require_one_token_with_rfc6901_escaping() -> None:
             base_common(),
             cache_metadata(),
         )
-    assert caught.value.code == "dangling-reference:command:Missing/X"
+    assert caught.value.code == "dangling-reference"
 
 
 @pytest.mark.parametrize(
@@ -897,6 +876,24 @@ def test_strict_reader_requires_canonical_bytes_and_exact_shape() -> None:
         # 2.0 normalizes to int 2, so canonical re-serialization differs.
         validate_snapshot_document(refloat.encode("utf-8"))
     assert caught.value.code == "noncanonical_snapshot_bytes"
+
+    float_payload["common_schemas"]["Guid"]["minLength"] = 2.5
+    canonical = serialize_tapir_snapshot(float_payload)
+    assert validate_snapshot_document(canonical)[0]["common_schemas"]["Guid"]["minLength"] == 2.5
+    for literal, reason in [
+        (b"2.50", "noncanonical_snapshot_bytes"),
+        (b"2.50000000000000001", "malformed_tapir_json"),
+    ]:
+        with pytest.raises(TapirSnapshotMetadataError, match=f"^{reason}$"):
+            validate_snapshot_document(canonical.replace(b"2.5", literal))
+    float_payload["common_schemas"]["Guid"]["minLength"] = float("nan")
+    with pytest.raises(TapirSourceError, match="document-envelope"):
+        serialize_tapir_snapshot(float_payload)
+    with pytest.raises(TapirSnapshotMetadataError, match="noncanonical_snapshot_bytes"):
+        validate_snapshot_document(payload.replace(b"27\n", b"27.0\n"))
+    for literal in (b"27.5", b"true"):
+        with pytest.raises(TapirSnapshotMetadataError, match="invalid_tapir_observed_assets"):
+            validate_snapshot_document(payload.replace(b"27\n", literal + b"\n"))
 
     invalid_command = json.loads(payload.decode("utf-8"))
     invalid_command["commands"]["GetAddOnVersion"]["api"] = "native"

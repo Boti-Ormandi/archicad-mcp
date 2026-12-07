@@ -100,7 +100,7 @@ def test_strict_json_ingress_rejects_malformed_duplicate_numbers_and_surrogates(
         (b'{"commands":{"A":{"x":"\xff"}},"$defs":{}}', "malformed_utf8"),
         (b'{"commands":', "malformed_json"),
         (b'{"commands":{"A":{},"A":{}},"$defs":{}}', "duplicate_json_name"),
-        (b'{"commands":{"A":{"x":1.25}},"$defs":{}}', "float_not_allowed"),
+        (b'{"commands":{"A":{"x":1.00000000000000001}},"$defs":{}}', "fractional-precision-loss"),
         (b'{"commands":{"A":{"x":NaN}},"$defs":{}}', "nonfinite_not_allowed"),
         (b'{"commands":{"A":{"x":"\\ud800"}},"$defs":{}}', "surrogate_not_allowed"),
     )

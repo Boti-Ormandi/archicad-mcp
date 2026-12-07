@@ -35,6 +35,7 @@ from archicad_mcp.schemas.registry import (
 from archicad_mcp.schemas.semver import compare_semver
 from archicad_mcp.schemas.updater import (
     PackagedTapir,
+    UpdateOutcome,
     auto_update_enabled,
     load_packaged_tapir,
     offline_mode_enabled,
@@ -272,12 +273,20 @@ class SchemaCoordinator:
 
         accepted: list[ProviderSnapshot] = []
         try:
-            await run_update_check(self._packaged, self.session, on_accepted=accepted.append)
+            outcome = await run_update_check(
+                self._packaged, self.session, on_accepted=accepted.append
+            )
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
-            logger.warning("Automatic schema update failed (%s)", type(exc).__name__)
-            return
+        except Exception:
+            outcome = UpdateOutcome("failed", "internal-error")
+        if outcome.status in {"failed", "upstream-rollback", "upstream-equivocation"}:
+            logger.warning(
+                "Automatic schema update failed or refused (%s); serving the current usable "
+                "schema. Run 'archicad-mcp schemas status --json' for status and "
+                "'archicad-mcp schemas update' to retry manually.",
+                outcome.error or outcome.status,
+            )
         if not accepted:
             return
         async with self._lock:

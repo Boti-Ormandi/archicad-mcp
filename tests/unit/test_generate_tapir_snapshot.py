@@ -178,13 +178,13 @@ def test_packaged_snapshot_metadata_matches_generator_constants() -> None:
                 ]
             ),
             _common_js(_COMMON_SCHEMAS),
-            "duplicate-command:Dup",
+            "duplicate-command",
             id="duplicate-command",
         ),
         pytest.param(
             'var gCommands = [{"a":1,"a":2}];',
             _common_js(_COMMON_SCHEMAS),
-            "duplicate-json-key:command_definitions.js:a",
+            "duplicate-json-key:command_definitions.js",
             id="duplicate-json-key",
         ),
         pytest.param(
@@ -217,30 +217,6 @@ def test_build_document_refuses_adversarial_inputs(
     with pytest.raises(InputRefused) as caught:
         build_document(commands_text.encode("utf-8"), common_text.encode("utf-8"))
     assert caught.value.code == expected_code
-
-
-def test_nonintegral_float_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    commands_text = _commands_js(
-        [
-            {
-                "name": "C",
-                "commands": [
-                    {
-                        "name": "Scaled",
-                        "version": "1.0.0",
-                        "description": "Scaled.",
-                        "inputScheme": {"type": "number", "multipleOf": 0.5},
-                        "outputScheme": None,
-                    }
-                ],
-            }
-        ]
-    )
-    common_text = _common_js(_COMMON_SCHEMAS)
-    _match_input_pins(monkeypatch, commands_text, common_text)
-    with pytest.raises(InputRefused) as caught:
-        build_document(commands_text.encode("utf-8"), common_text.encode("utf-8"))
-    assert caught.value.code.startswith("nonintegral-float:")
 
 
 def test_input_digest_mismatch_refuses_before_writing(
