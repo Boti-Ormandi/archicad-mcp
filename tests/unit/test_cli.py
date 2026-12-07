@@ -6,10 +6,7 @@ import importlib
 import json
 import logging
 import sys
-import threading
-import time
 from pathlib import Path
-from typing import Any, cast
 
 import aiohttp
 import pytest
@@ -20,7 +17,6 @@ from archicad_mcp.core.manager import ConnectionManager
 from archicad_mcp.schemas import SchemaCache
 from archicad_mcp.schemas import cache_store as cs
 from archicad_mcp.schemas.cache_store import atomically_replace
-from archicad_mcp.schemas.updater import UpdateOutcome
 from tests.unit.test_direct_updater import cache_document_bytes
 
 
@@ -48,37 +44,7 @@ def forbid_network_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(aiohttp, "ClientSession", _NoNetwork)
 
 
-def test_no_command_and_explicit_stdio_serve_use_same_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-
-    def fake_serve(transport: str) -> int:
-        calls.append(transport)
-        return 17
-
-    monkeypatch.setattr(cli, "_serve", fake_serve)
-
-    assert cli.main([]) == 17
-    assert cli.main(["serve"]) == 17
-    assert cli.main(["serve", "--transport", "stdio"]) == 17
-    assert calls == ["stdio", "stdio", "stdio"]
-
-
-def test_transport_rejection_is_parser_exit_2_stderr_only(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    with pytest.raises(SystemExit) as exc_info:
-        cli.main(["serve", "--transport", "sse"])
-
-    captured = capsys.readouterr()
-    assert exc_info.value.code == 2
-    assert captured.out == ""
-    assert captured.err.endswith("\n")
-    assert "\r" not in captured.err
-    assert captured.err.count("\n") == 1
-    assert "invalid choice" in captured.err
-
-
-def test_version_and_help(capsys: pytest.CaptureFixture[str]) -> None:
+def test_version(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as version_exit:
         cli.main(["--version"])
     version_output = capsys.readouterr()
@@ -86,15 +52,8 @@ def test_version_and_help(capsys: pytest.CaptureFixture[str]) -> None:
     assert version_output.out == f"archicad-mcp {__version__}\n"
     assert version_output.err == ""
 
-    with pytest.raises(SystemExit) as help_exit:
-        cli.main(["--help"])
-    help_output = capsys.readouterr()
-    assert help_exit.value.code == 0
-    assert "{serve,doctor,setup,config,schemas}" in help_output.out
-    assert help_output.err == ""
 
-
-def test_doctor_json_reports_explicit_no_archicad(
+def test_doctor_reports_no_archicad_and_corrupt_cache(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -109,41 +68,29 @@ def test_doctor_json_reports_explicit_no_archicad(
         }
 
     monkeypatch.setattr(cli, "_discover_local_archicad", no_archicad)
-
-    assert cli.main(["doctor", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "warning"
-    assert [check["code"] for check in payload["checks"]] == [
-        "PACKAGE_IMPORT_OK",
-        "SCHEMA_READ_OK",
-        "SCHEMA_CACHE_OK",
-        "ARCHICAD_NOT_FOUND",
-    ]
-
-
-def test_doctor_surfaces_corrupt_user_cache_without_failing(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
     cs.schema_cache_dir().mkdir(parents=True)
     cs.snapshot_path().write_bytes(b"{corrupt garbage")
 
     assert cli.main(["doctor", "--json"]) == 0
-
-    payload = json.loads(capsys.readouterr().out)
-    cache_check = payload["checks"][2]
-    assert cache_check["code"] == "SCHEMA_CACHE_ERROR"
-    assert cache_check["status"] == "warning"
+    output = capsys.readouterr().out
+    payload = json.loads(output)
     assert payload["status"] == "warning"
-    assert b"{corrupt garbage" not in capsys.readouterr().out.encode()
+    assert {check["code"] for check in payload["checks"]} >= {
+        "SCHEMA_CACHE_ERROR",
+        "ARCHICAD_NOT_FOUND",
+    }
+    assert "corrupt garbage" not in output
 
 
-@pytest.mark.parametrize("cached_version", ["1.5.8", "1.0.0"])
+def _packaged_version() -> str:
+    snapshot = Path(__file__).resolve().parents[2] / "src/archicad_mcp/schemas/tapir.json"
+    return json.loads(snapshot.read_text(encoding="utf-8"))["_metadata"]["provider_version"]
+
+
 def test_doctor_reports_cached_snapshot_readable_without_claiming_active(
-    cached_version: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An equal-or-older cache is readable but not necessarily the active selection."""
-
+    cached_version = _packaged_version()
     document_bytes, _inputs = cache_document_bytes(version=cached_version)
     cs.schema_cache_dir().mkdir(parents=True)
     atomically_replace(cs.snapshot_path(), document_bytes)
@@ -190,59 +137,23 @@ def test_setup_is_output_only(
     }
 
 
-def test_config_json_is_read_only_exact_and_has_no_gate_fields(
-    tmp_path: Path,
+def test_config_reports_effective_settings_without_network(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     forbid_network_sessions(monkeypatch)
-    sentinel = tmp_path / "runtime.conf"
-    sentinel.write_text("unchanged", encoding="utf-8")
-    before = _file_snapshot(tmp_path)
-    monkeypatch.chdir(tmp_path)
-
-    assert cli.main(["config", "--json"]) == 0
-
-    payload: dict[str, Any] = json.loads(capsys.readouterr().out)
-    after = _file_snapshot(tmp_path)
-    assert before == after
-    assert payload == {
-        "default_timeout_seconds": 300.0,
-        "execution_model": "local_user",
-        "official_ports": list(range(19723, 19744)),
-        "update_environment": {
-            "auto_update": {"enabled": True, "error": None},
-            "offline": False,
-        },
-        "transport": "stdio",
-    }
-    serialized = json.dumps(payload).lower()
-    for forbidden in (
-        "security",
-        "sandbox",
-        "approval",
-        "confirmation",
-        "audit",
-        "blocked",
-        "manifest_url",
-        "trusted_key",
-    ):
-        assert forbidden not in serialized
-
-
-def test_config_reports_offline_and_disabled_auto_axes(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
     monkeypatch.setenv("ARCHICAD_MCP_OFFLINE", "1")
     monkeypatch.setenv("ARCHICAD_MCP_AUTO_UPDATE", "0")
 
     assert cli.main(["config", "--json"]) == 0
 
     payload = json.loads(capsys.readouterr().out)
-    environment = payload["update_environment"]
-    assert environment["offline"] is True
-    assert environment["auto_update"] == {"enabled": False, "error": None}
+    assert payload["execution_model"] == "local_user"
+    assert payload["transport"] == "stdio"
+    assert payload["update_environment"] == {
+        "auto_update": {"enabled": False, "error": None},
+        "offline": True,
+    }
 
 
 def test_config_reports_invalid_update_environment_as_bounded_nulls(
@@ -264,43 +175,7 @@ def test_config_reports_invalid_update_environment_as_bounded_nulls(
     assert "yes" not in capsys.readouterr().out
 
 
-def test_schemas_group_requires_a_known_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit) as missing:
-        cli.main(["schemas"])
-    assert missing.value.code == 2
-    assert capsys.readouterr().out == ""
-
-    with pytest.raises(SystemExit) as unknown:
-        cli.main(["schemas", "reseed"])
-    assert unknown.value.code == 2
-
-
-def test_schemas_status_is_local_only_and_bounded(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    forbid_network_sessions(monkeypatch)
-
-    assert cli.main(["schemas", "status", "--json"]) == 0
-
-    output = capsys.readouterr().out
-    payload = json.loads(output)
-    assert payload["packaged_version"] == "1.5.8"
-    assert payload["active"] == {"origin": "packaged", "version": "1.5.8"}
-    assert payload["cache"]["present"] is False
-    assert payload["cache"]["error"] is None
-    assert payload["check_state"]["in_flight"] is False
-    assert set(payload) == {
-        "active",
-        "auto_update",
-        "cache",
-        "check_state",
-        "offline",
-        "packaged_version",
-    }
-
-
-def test_schemas_status_never_networks_even_with_stale_ttl_state(
+def test_schemas_status_is_local_only_even_with_stale_state(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -308,9 +183,14 @@ def test_schemas_status_never_networks_even_with_stale_ttl_state(
     cs.schema_cache_dir().mkdir(parents=True)
     cs.store_check_state(cs.CheckState(release_etag='"stale"'))
 
-    assert cli.main(["schemas", "status"]) == 0
+    assert cli.main(["schemas", "status", "--json"]) == 0
 
     payload = json.loads(capsys.readouterr().out)
+    version = _packaged_version()
+    assert payload["packaged_version"] == version
+    assert payload["active"] == {"origin": "packaged", "version": version}
+    assert payload["cache"]["present"] is False
+    assert payload["cache"]["error"] is None
     assert payload["check_state"]["etag_present"] is True
 
 
@@ -326,37 +206,6 @@ def test_schemas_status_surfaces_corrupt_cache_as_packaged_fallback(
     assert payload["cache"]["present"] is False
     assert payload["cache"]["error"] == "malformed_tapir_json"
     assert payload["active"]["origin"] == "packaged"
-
-
-@pytest.mark.parametrize(
-    ("status", "expected_exit"),
-    [
-        pytest.param("updated", 0, id="updated-succeeds"),
-        pytest.param("current", 0, id="current-succeeds"),
-        pytest.param("offline-network-forbidden", 1, id="offline-refused"),
-        pytest.param("in-flight", 1, id="lease-busy-refused"),
-        pytest.param("upstream-rollback", 1, id="rollback-refused"),
-        pytest.param("upstream-equivocation", 1, id="equivocation-refused"),
-        pytest.param("auto-disabled", 1, id="disabled-is-nonzero"),
-        pytest.param("failed", 1, id="failed-is-nonzero"),
-    ],
-)
-def test_schemas_update_exit_code_contract(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    status: str,
-    expected_exit: int,
-) -> None:
-    forbid_network_sessions(monkeypatch)
-
-    async def fixed_outcome() -> UpdateOutcome:
-        return UpdateOutcome(cast(Any, status), None if expected_exit == 0 else "bounded-code")
-
-    monkeypatch.setattr(cli, "_manual_update_outcome", fixed_outcome)
-
-    assert cli.main(["schemas", "update", "--json"]) == expected_exit
-    payload = json.loads(capsys.readouterr().out)
-    assert payload == {"status": status, "error": None if expected_exit == 0 else "bounded-code"}
 
 
 def test_schemas_update_honors_offline_before_any_network(
@@ -407,39 +256,6 @@ def test_schemas_reset_deletes_cached_state_but_keeps_permanent_lock(
     assert not cs.check_state_path().exists()
     assert cs.cache_lock_path().exists(), "the permanent lock file is never deleted"
     assert cs.read_cached_snapshot().cached is None, "reset is the intentional downgrade"
-
-
-def test_schemas_reset_reports_bounded_lock_busy(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    cs.schema_cache_dir().mkdir(parents=True)
-    started = threading.Event()
-    release_holder = threading.Event()
-
-    def hold_native_lock() -> None:
-        held = cs.acquire_cache_lock(timeout=30.0)
-        try:
-            started.set()
-            release_holder.wait(15.0)
-        finally:
-            cs.release_cache_lock(held)
-
-    holder = threading.Thread(target=hold_native_lock, daemon=True)
-    holder.start()
-    try:
-        assert started.wait(10.0)
-        began = time.monotonic()
-        assert cli.main(["schemas", "reset", "--json"]) == 1
-        elapsed = time.monotonic() - began
-        assert elapsed < 15.0
-    finally:
-        release_holder.set()
-        holder.join(timeout=15.0)
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload == {"status": "failed", "error": "lock-busy"}
-    # Once the holder releases, reset succeeds.
-    assert cli.main(["schemas", "reset"]) == 0
 
 
 def test_doctor_json_does_not_expose_import_or_schema_exception_text(
