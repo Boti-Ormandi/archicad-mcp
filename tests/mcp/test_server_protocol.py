@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from decimal import Decimal
 from importlib.metadata import entry_points
+from pathlib import Path
+from typing import Any
 
+import aiohttp
 import pytest
 from mcp.client import Client
 
@@ -12,7 +17,10 @@ from archicad_mcp import cli as cli_module
 from archicad_mcp import server as server_module
 from archicad_mcp.core.connection import ArchicadConnection
 from archicad_mcp.core.manager import ConnectionManager
+from archicad_mcp.schemas import updater as upd
 from archicad_mcp.schemas.cache import SchemaCache
+from archicad_mcp.schemas.github_release import FetchOutcome
+from tests.unit.test_direct_updater import FakeGitHub, routes_for
 
 
 async def _no_archicad_scan(_: ConnectionManager) -> None:
@@ -36,8 +44,10 @@ async def _one_tapir_instance(manager: ConnectionManager) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _offline_lifespans(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Protocol tests never exercise live update networking."""
+def _offline_lifespans(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Protocol tests isolate the cache and default to no update networking."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.setenv("ARCHICAD_MCP_OFFLINE", "1")
 
 
@@ -421,3 +431,66 @@ def test_console_entry_point_targets_cli() -> None:
     )
     assert entry_point.value == "archicad_mcp.cli:main"
     assert entry_point.load() is cli_module.main
+
+
+@pytest.mark.asyncio
+async def test_live_fractional_update_through_official_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ARCHICAD_MCP_OFFLINE", "0")
+    monkeypatch.setenv("ARCHICAD_MCP_AUTO_UPDATE", "1")
+    monkeypatch.setattr(ConnectionManager, "scan_and_connect", _one_tapir_instance)
+    baseline = upd.load_packaged_tapir().provider_version
+    candidate = f"{int(baseline.split('.')[0]) + 1}.0.0"
+    started, release = asyncio.Event(), asyncio.Event()
+    fake = FakeGitHub(routes_for(candidate))
+
+    async def gated_fetch(url: str, maximum: int) -> FetchOutcome:
+        started.set()
+        await release.wait()
+        return await fake(url, maximum)
+
+    async def fetched_update(
+        packaged: upd.PackagedTapir, session: aiohttp.ClientSession, **kwargs: Any
+    ) -> upd.UpdateOutcome:
+        del session
+        return await upd.run_update_check(packaged, fetch=gated_fetch, **kwargs)
+
+    monkeypatch.setattr(server_module, "run_update_check", fetched_update)
+    async with Client(server_module.create_server()) as client:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        initial = await client.call_tool("get_docs", {"command": "tapir:GetAddOnVersion"})
+        assert initial.structured_content is not None
+        assert initial.structured_content["provider_version"] == baseline
+        release.set()
+        async with asyncio.timeout(10):
+            while True:
+                result = await client.call_tool("get_docs", {"command": "tapir:ModifyShells"})
+                if (
+                    result.structured_content
+                    and result.structured_content.get("provider_version") == candidate
+                ):
+                    break
+                await asyncio.sleep(0.01)
+        assert not result.is_error
+        document = result.structured_content
+        wire = next(
+            json.loads(part.text, parse_float=Decimal)
+            for part in result.content
+            if part.type == "text"
+        )
+        angle = wire["command"]["parameters"]["properties"]["shellsWithDetails"]["items"][
+            "properties"
+        ]["revolutionAngle"]
+        assert angle["maximum"] == Decimal("6.283185307179587")
+        assert wire["$defs"]["Angle"]["multipleOf"] == Decimal("0.5")
+        newer = await client.call_tool("get_docs", {"command": "tapir:GetComponentsOfElements"})
+        assert newer.structured_content is not None
+        assert newer.structured_content["provider_version"] == candidate
+        calls = list(fake.calls)
+
+    monkeypatch.setenv("ARCHICAD_MCP_OFFLINE", "1")
+    async with Client(server_module.create_server()) as client:
+        restarted = await client.call_tool("get_docs", {"command": "tapir:ModifyShells"})
+        assert restarted.structured_content == document
+    assert fake.calls == calls

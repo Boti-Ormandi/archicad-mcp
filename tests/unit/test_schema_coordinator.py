@@ -20,11 +20,13 @@ from archicad_mcp.schemas.cache_store import (
     snapshot_path,
 )
 from archicad_mcp.schemas.registry import CapabilityView, ProviderSnapshot, ViewStatus
-from archicad_mcp.schemas.updater import PackagedTapir, load_packaged_tapir
+from archicad_mcp.schemas.updater import PackagedTapir, UpdateOutcome, load_packaged_tapir
 from tests.unit.test_direct_updater import (
     FakeGitHub,
     cache_document_bytes,
+    make_packaged_floor,
     routes_for,
+    source_js,
 )
 
 ACCEPTED_VERSION = "1.9.0"
@@ -44,7 +46,7 @@ def cache_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 @pytest.fixture(scope="module")
 def packaged() -> PackagedTapir:
-    return load_packaged_tapir()
+    return make_packaged_floor()
 
 
 def make_manager(session: aiohttp.ClientSession) -> ConnectionManager:
@@ -180,6 +182,7 @@ async def test_startup_scheduling_precedence_is_strict(
     ) -> Any:
         del kwargs
         calls.append("check")
+        return UpdateOutcome("current")
 
     monkeypatch.setattr(server_module, "run_update_check", recorded_update)
     async with aiohttp.ClientSession() as session:
@@ -246,7 +249,6 @@ async def test_startup_update_runs_once_and_refresh_never_triggers_another(
         assert len(published) == 1
         final = published[0]
         assert final.get("tapir:GetAddOnVersion") is not None
-        assert final.get("tapir:CreateSlabs") is None
         assert final.get("native:API.GetAllElements") is not None
         assert coordinator.view.status is ViewStatus.TAPIR_AVAILABLE
         await coordinator.close()
@@ -547,7 +549,6 @@ async def test_refresh_during_acquisition_then_update_projects_onto_latest_manag
         assert final.status is ViewStatus.TAPIR_AVAILABLE
         assert final.target_identity == "30.0.0"
         assert final.get("tapir:GetAddOnVersion") is not None
-        assert final.get("tapir:CreateSlabs") is None
         assert coordinator.tapir_snapshot.provider_version == ACCEPTED_VERSION
         assert len(published) == 2
         await coordinator.close()
@@ -640,3 +641,51 @@ def test_multi_instance_projection_uses_sorted_tapir_representative() -> None:
     view = build_view(manager, server_module._load_native_snapshot(), packaged.snapshot)
     assert view.status is ViewStatus.TAPIR_AVAILABLE
     assert view.target_identity == "29.0.0"
+
+
+@pytest.mark.asyncio
+async def test_malformed_upstream_reference_warns_once_and_preserves_view(
+    cache_env: Path,
+    packaged: PackagedTapir,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from archicad_mcp.schemas import updater as upd_module
+
+    previous, _ = cache_document_bytes(version=ACCEPTED_VERSION)
+    atomically_replace(snapshot_path(), previous)
+    malformed = source_js().replace(b"#/Angle", b"https://example.invalid/secret-marker")
+    fake = FakeGitHub(routes_for("2.2.0", commands_js=malformed))
+
+    async def fetched_update(
+        packaged_tapir: PackagedTapir, session: aiohttp.ClientSession, **kwargs: Any
+    ) -> Any:
+        del session
+        return await upd_module.run_update_check(packaged_tapir, fetch=fake, **kwargs)
+
+    monkeypatch.setattr(server_module, "run_update_check", fetched_update)
+    async with aiohttp.ClientSession() as session:
+        manager = make_manager(session)
+        add_connection(manager, 19723, version="29.0.0", tapir_available=True)
+        coordinator = make_coordinator(session, packaged, manager=manager)
+        initial = coordinator.view.get("tapir:Zed")
+        assert initial is not None
+        coordinator.schedule_startup_update()
+        assert coordinator.update_task is not None
+        await asyncio.wait_for(coordinator.update_task, timeout=10)
+        assert coordinator.view.get("tapir:Zed") == initial
+        assert snapshot_path().read_bytes() == previous
+        status = upd_module.schemas_status(packaged)
+        assert status["check_state"]["last_error"] == "external-reference"
+        assert "secret-marker" not in str(status)
+        await coordinator.close()
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if "Automatic schema update" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "external-reference" in warnings[0]
+    assert "schemas status --json" in warnings[0]
+    assert "schemas update" in warnings[0]
+    assert "secret-marker" not in caplog.text

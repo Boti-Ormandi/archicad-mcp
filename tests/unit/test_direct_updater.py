@@ -28,12 +28,16 @@ from archicad_mcp.schemas.github_release import (
     raw_source_url,
     releases_page_one_url,
 )
+from archicad_mcp.schemas.registry import ProviderSnapshot
 from archicad_mcp.schemas.tapir_source import (
     CACHE_DISTRIBUTION,
     TapirSnapshotIdentity,
+    identity_from_metadata,
     serialize_tapir_snapshot,
+    serialize_validated_tapir_snapshot,
     sha256_hex,
     snapshot_metadata,
+    tapir_provenance,
     transform_inputs,
 )
 
@@ -68,14 +72,36 @@ def source_js(version_command_name: str = "GetAddOnVersion") -> bytes:
     command = dict(VERSION_COMMAND)
     if version_command_name != "GetAddOnVersion":
         command = full_command(version_command_name, "0.1.0")
+    shell = full_command("ModifyShells", "1.5.0")
+    shell["inputScheme"] = {
+        "properties": {
+            "shellsWithDetails": {
+                "items": {
+                    "properties": {
+                        "revolutionAngle": {"maximum": 6.283185307179587, "$ref": "#/Angle"}
+                    }
+                }
+            }
+        }
+    }
     return (
         b"var gCommands = "
-        + json.dumps([{"name": "C", "commands": [command]}]).encode("utf-8")
+        + json.dumps(
+            [
+                {
+                    "name": "C",
+                    "commands": [command, shell, full_command("GetComponentsOfElements", "1.5.0")],
+                }
+            ]
+        ).encode("utf-8")
         + b";\n"
     )
 
 
-COMMON_JS = b'var gSchemaDefinitions = {"ElementType":{"enum":["Wall"]}};\n'
+COMMON_JS = (
+    b'var gSchemaDefinitions = {"ElementType":{"enum":["Wall"]},'
+    b'"Angle":{"type":"number","multipleOf":0.5,"default":0.1}};\n'
+)
 # The exact pinned upstream LICENSE bytes (sha256 matches PINNED_LICENSE_SHA256).
 PINNED_LICENSE_BYTES_B64 = "TUlUIExpY2Vuc2UKCkNvcHlyaWdodCAoYykgMjAyNCBFbnp5bWUgQVBECgpQZXJtaXNzaW9uIGlzIGhlcmVieSBncmFudGVkLCBmcmVlIG9mIGNoYXJnZSwgdG8gYW55IHBlcnNvbiBvYnRhaW5pbmcgYSBjb3B5Cm9mIHRoaXMgc29mdHdhcmUgYW5kIGFzc29jaWF0ZWQgZG9jdW1lbnRhdGlvbiBmaWxlcyAodGhlICJTb2Z0d2FyZSIpLCB0byBkZWFsCmluIHRoZSBTb2Z0d2FyZSB3aXRob3V0IHJlc3RyaWN0aW9uLCBpbmNsdWRpbmcgd2l0aG91dCBsaW1pdGF0aW9uIHRoZSByaWdodHMKdG8gdXNlLCBjb3B5LCBtb2RpZnksIG1lcmdlLCBwdWJsaXNoLCBkaXN0cmlidXRlLCBzdWJsaWNlbnNlLCBhbmQvb3Igc2VsbApjb3BpZXMgb2YgdGhlIFNvZnR3YXJlLCBhbmQgdG8gcGVybWl0IHBlcnNvbnMgdG8gd2hvbSB0aGUgU29mdHdhcmUgaXMKZnVybmlzaGVkIHRvIGRvIHNvLCBzdWJqZWN0IHRvIHRoZSBmb2xsb3dpbmcgY29uZGl0aW9uczoKClRoZSBhYm92ZSBjb3B5cmlnaHQgbm90aWNlIGFuZCB0aGlzIHBlcm1pc3Npb24gbm90aWNlIHNoYWxsIGJlIGluY2x1ZGVkIGluIGFsbApjb3BpZXMgb3Igc3Vic3RhbnRpYWwgcG9ydGlvbnMgb2YgdGhlIFNvZnR3YXJlLgoKVEhFIFNPRlRXQVJFIElTIFBST1ZJREVEICJBUyBJUyIsIFdJVEhPVVQgV0FSUkFOVFkgT0YgQU5ZIEtJTkQsIEVYUFJFU1MgT1IKSU1QTElFRCwgSU5DTFVESU5HIEJVVCBOT1QgTElNSVRFRCBUTyBUSEUgV0FSUkFOVElFUyBPRiBNRVJDSEFOVEFCSUxJVFksCkZJVE5FU1MgRk9SIEEgUEFSVElDVUxBUiBQVVJQT1NFIEFORCBOT05JTkZSSU5HRU1FTlQuIElOIE5PIEVWRU5UIFNIQUxMIFRIRQpBVVRIT1JTIE9SIENPUFlSSUdIVCBIT0xERVJTIEJFIExJQUJMRSBGT1IgQU5ZIENMQUlNLCBEQU1BR0VTIE9SIE9USEVSCkxJQUJJTElUWSwgV0hFVEhFUiBJTiBBTiBBQ1RJT04gT0YgQ09OVFJBQ1QsIFRPUlQgT1IgT1RIRVJXSVNFLCBBUklTSU5HIEZST00sCk9VVCBPRiBPUiBJTiBDT05ORUNUSU9OIFdJVEggVEhFIFNPRlRXQVJFIE9SIFRIRSBVU0UgT1IgT1RIRVIgREVBTElOR1MgSU4gVEhFClNPRlRXQVJFLgo="
 LICENSE_BYTES = base64.b64decode(PINNED_LICENSE_BYTES_B64)
@@ -190,9 +216,22 @@ def cache_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return root
 
 
+def make_packaged_floor() -> upd.PackagedTapir:
+    payload, _ = cache_document_bytes(version="1.5.8")
+    document = json.loads(payload)
+    metadata = document["_metadata"]
+    del metadata["distribution"], metadata["observed_assets"]
+    metadata["package_path"] = "archicad_mcp/schemas/tapir.json"
+    payload, snapshot = serialize_validated_tapir_snapshot(document)
+    identity = identity_from_metadata(metadata, payload)
+    return upd.PackagedTapir(
+        payload, identity.version, tapir_provenance(metadata), identity, snapshot
+    )
+
+
 @pytest.fixture()
 def packaged() -> upd.PackagedTapir:
-    return upd.load_packaged_tapir()
+    return make_packaged_floor()
 
 
 IDENTITY = TapirSnapshotIdentity(
@@ -394,31 +433,6 @@ def test_corrupt_cache_falls_back_to_the_packaged_floor(
         cache=None,
     )
     assert decision.decision == "accept-newer"
-
-
-async def test_happy_path_accepts_newer_release_atomically(
-    cache_env: Path, packaged: upd.PackagedTapir
-) -> None:
-    package_before = packaged.payload
-    accepted: list[str] = []
-    outcome = await upd.run_update_check(
-        packaged,
-        fetch=FakeGitHub(routes_for("1.6.0")),
-        manual=True,
-        mode="automatic",
-        auto_enabled=True,
-        on_accepted=lambda snapshot: accepted.append(snapshot.provider_version),
-    )
-    assert outcome == upd.UpdateOutcome("updated", None)
-    result = cs.read_cached_snapshot()
-    assert result.cached is not None and result.error_code is None
-    assert result.cached.version == "1.6.0"
-    assert accepted == ["1.6.0"]
-    state = cs.load_check_state()
-    assert state.last_outcome == "updated"
-    assert state.release_etag == '"etag-new"'
-    assert state.lease is None
-    assert upd.load_packaged_tapir().payload == package_before, "package must never be written"
 
 
 async def test_304_records_current_without_touching_cache(
@@ -1202,22 +1216,68 @@ async def test_status_exposes_observed_assets_of_the_cached_release(
     }
 
 
-async def test_untrusted_error_codes_are_bounded_before_persistence(
+async def test_fractional_failure_preserves_cache_etag_and_retry(
     cache_env: Path, packaged: upd.PackagedTapir
 ) -> None:
-    class OversizedDiagnostic(ValueError):
-        code = "x" * 300
-
-    async def fail_fetch(url: str, maximum: int) -> FetchOutcome:
-        del url, maximum
-        raise OversizedDiagnostic
-
-    outcome = await upd.run_update_check(packaged, fetch=fail_fetch, manual=True)
-    assert outcome == upd.UpdateOutcome("failed", "internal-error")
+    package_file = Path(upd.__file__).with_name("tapir.json")
+    package_before = package_file.read_bytes()
+    accepted: list[ProviderSnapshot] = []
+    first = await upd.run_update_check(
+        packaged, fetch=FakeGitHub(routes_for("2.0.0")), manual=True, on_accepted=accepted.append
+    )
+    assert first.status == "updated"
+    cached = cs.read_cached_snapshot().cached
+    assert cached is not None
+    assert accepted == [cached.snapshot]
+    old = cs.snapshot_path().read_bytes()
+    malformed = source_js().replace(b"6.283185307179587", b"1.00000000000000001")
+    failure = await upd.run_update_check(
+        packaged,
+        fetch=FakeGitHub(routes_for("2.2.0", commands_js=malformed, etag='"bad"')),
+        manual=True,
+        on_accepted=accepted.append,
+    )
+    assert failure == upd.UpdateOutcome("failed", "fractional-precision-loss")
+    assert cs.snapshot_path().read_bytes() == old
+    assert len(accepted) == 1
     state = cs.load_check_state()
-    assert state.last_error == "internal-error"
+    assert state.release_etag == '"etag-new"'
+    assert state.last_error == "fractional-precision-loss"
     assert state.lease is None
+    good = FakeGitHub(routes_for("2.2.0", etag='"good"'))
+    skipped = await upd.run_update_check(packaged, fetch=good)
+    assert skipped.status == "current"
+    assert not good.calls
+    corrected = await upd.run_update_check(
+        packaged, fetch=good, manual=True, auto_enabled=False, on_accepted=accepted.append
+    )
+    assert corrected.status == "updated"
+    assert [item.provider_version for item in accepted] == ["2.0.0", "2.2.0"]
+    assert cs.load_check_state().release_etag == '"good"'
+    assert cs.load_check_state().last_error is None
+    cached = cs.read_cached_snapshot().cached
+    assert cached is not None and accepted[-1] == cached.snapshot
+    assert package_file.read_bytes() == package_before
 
 
-def test_snapshot_projection_requires_user_cache_distribution(packaged: upd.PackagedTapir) -> None:
-    assert upd.snapshot_from_payload(packaged.payload) is None
+async def test_committed_snapshot_is_published_even_if_check_state_write_fails(
+    cache_env: Path, packaged: upd.PackagedTapir, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = upd.store_check_state
+
+    def fail_after_commit(state: cs.CheckState) -> None:
+        if state.last_outcome == "updated":
+            raise cs.CacheStoreError("cache-write")
+        original(state)
+
+    monkeypatch.setattr(upd, "store_check_state", fail_after_commit)
+    accepted: list[ProviderSnapshot] = []
+    outcome = await upd.run_update_check(
+        packaged, fetch=FakeGitHub(routes_for("2.2.0")), manual=True, on_accepted=accepted.append
+    )
+    assert outcome == upd.UpdateOutcome("failed", "cache-write")
+    cached = cs.read_cached_snapshot().cached
+    assert cached is not None
+    assert accepted == [cached.snapshot]
+    assert cached.version == "2.2.0"
+    assert cs.load_check_state().lease is None

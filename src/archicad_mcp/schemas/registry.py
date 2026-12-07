@@ -8,15 +8,16 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Literal, NoReturn, TypeAlias, cast
 
 from rapidfuzz import fuzz
 
+from archicad_mcp.schemas.json_numbers import JsonNumberError, parse_number
+
 ProviderName: TypeAlias = Literal["native", "tapir"]
-JsonValue: TypeAlias = bool | int | str | list["JsonValue"] | dict[str, "JsonValue"] | None
+JsonValue: TypeAlias = bool | int | float | str | list["JsonValue"] | dict[str, "JsonValue"] | None
 
 _PROVIDERS: Final = frozenset({"native", "tapir"})
 _CAMEL_ACRONYM_BOUNDARY: Final = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -561,14 +562,14 @@ def _parse_json_bytes(source_bytes: bytes) -> JsonValue:
             json.loads(
                 text,
                 object_pairs_hook=_object_without_duplicates,
-                parse_float=_reject_float,
-                parse_int=_parse_int,
+                parse_float=parse_number,
+                parse_int=parse_number,
                 parse_constant=_reject_nonfinite,
             ),
         )
     except _DuplicateJsonName as exc:
         raise SchemaRegistryError("duplicate_json_name") from exc
-    except _ForbiddenJsonNumber as exc:
+    except JsonNumberError as exc:
         raise SchemaRegistryError(exc.code) from exc
     except (json.JSONDecodeError, RecursionError) as exc:
         raise SchemaRegistryError("malformed_json") from exc
@@ -580,12 +581,6 @@ class _DuplicateJsonName(ValueError):
     pass
 
 
-class _ForbiddenJsonNumber(ValueError):
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
-
-
 def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -595,23 +590,15 @@ def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _parse_int(raw: str) -> int:
-    return int(Decimal(raw))
-
-
-def _reject_float(_raw: str) -> NoReturn:
-    raise _ForbiddenJsonNumber("float_not_allowed")
-
-
 def _reject_nonfinite(_raw: str) -> NoReturn:
-    raise _ForbiddenJsonNumber("nonfinite_not_allowed")
+    raise JsonNumberError("nonfinite_not_allowed")
 
 
 def _validate_json_tree(root: JsonValue) -> None:
     stack: list[object] = [root]
     while stack:
         value = stack.pop()
-        if value is None or type(value) in {bool, int}:
+        if value is None or type(value) in {bool, int, float}:
             continue
         if type(value) is str:
             if _has_surrogate(value):

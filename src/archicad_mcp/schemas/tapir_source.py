@@ -15,12 +15,20 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 from typing import Any, Final, NoReturn, cast
 
-from archicad_mcp.schemas.registry import ProviderName, SchemaRegistryError, load_provider_snapshot
+from archicad_mcp.schemas.json_numbers import (
+    MAX_JSON_NUMBER_LENGTH,
+    JsonNumberError,
+    parse_number,
+)
+from archicad_mcp.schemas.registry import (
+    ProviderName,
+    ProviderSnapshot,
+    SchemaRegistryError,
+    load_provider_snapshot,
+)
 from archicad_mcp.schemas.semver import (
-    SAFE_INTEGER_MAXIMUM,
     SemverValidationError,
     compare_semver,
     is_stable_release_version,
@@ -53,7 +61,6 @@ _CONTROL_CHARACTER_LIMIT: Final[int] = 0x20
 
 MAX_NAME_LENGTH: Final[int] = 120
 MAX_DESCRIPTION_LENGTH: Final[int] = 4096
-MAX_JSON_NUMBER_LENGTH: Final[int] = 128
 
 SNAPSHOT_DOCUMENT_KEYS: Final[frozenset[str]] = frozenset(
     {"commands", "element_types", "common_schemas", "_metadata"}
@@ -141,112 +148,37 @@ class _DuplicateKey(ValueError):
     pass
 
 
-class _ForbiddenNumber(ValueError):
-    def __init__(self, code: str) -> None:
-        self.code = code
-        super().__init__(code)
-
-
-class _MarkedNumber(dict[str, str]):
-    """Sentinel preserving the raw literal until integral normalization."""
-
-
-_INTEGRAL = "__integral__"
-_NONINTEGRAL = "__nonintegral__"
-
-
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise _DuplicateKey(key)
+            raise _DuplicateKey
         result[key] = value
     return result
 
 
-def _parse_int(raw: str) -> int:
-    if len(raw) > MAX_JSON_NUMBER_LENGTH:
-        raise _ForbiddenNumber("numeric-literal-too-long")
-    try:
-        value = Decimal(raw)
-    except InvalidOperation as exc:
-        raise _ForbiddenNumber("integer-out-of-range") from exc
-    if not value.is_finite() or abs(value) > SAFE_INTEGER_MAXIMUM:
-        raise _ForbiddenNumber("integer-out-of-range")
-    return int(value)
-
-
-def _parse_float(raw: str) -> _MarkedNumber:
-    """Classify one JSON float literal under exact decimal semantics.
-
-    Integral literals normalize to integers only when their exact decimal
-    value stays within the safe range; binary-float rounding never promotes a
-    nonintegral or out-of-range literal into an accepted integer.
-    """
-
-    if len(raw) > MAX_JSON_NUMBER_LENGTH:
-        raise _ForbiddenNumber("numeric-literal-too-long")
-    try:
-        value = Decimal(raw)
-    except InvalidOperation:
-        return _MarkedNumber({_NONINTEGRAL: raw})
-    if value.is_finite() and value == value.to_integral_value():
-        if abs(value) > SAFE_INTEGER_MAXIMUM:
-            raise _ForbiddenNumber("integer-out-of-range")
-        return _MarkedNumber({_INTEGRAL: str(value.quantize(Decimal(1)))})
-    return _MarkedNumber({_NONINTEGRAL: raw})
-
-
 def _parse_constant(raw: str) -> NoReturn:
-    raise _ForbiddenNumber(f"forbidden-constant:{raw}")
-
-
-def _normalize_value(node: object, path: str) -> object:
-    """Resolve marked numbers; integral floats become ints, others are refused."""
-
-    if isinstance(node, _MarkedNumber):
-        if _INTEGRAL in node:
-            return int(node[_INTEGRAL])
-        _refuse(f"nonintegral-float:{path}:{node[_NONINTEGRAL]}")
-    if isinstance(node, dict):
-        normalized: dict[str, Any] = {}
-        for key, child in cast(dict[str, Any], node).items():
-            child_path = key if path == "" else f"{path}.{key}"
-            normalized[key] = _normalize_value(child, child_path)
-        return normalized
-    if isinstance(node, list):
-        return [_normalize_value(child, f"{path}[{index}]") for index, child in enumerate(node)]
-    return node
+    raise JsonNumberError(f"forbidden-constant:{raw}")
 
 
 def strict_json_text(text: str) -> object:
-    """Parse strict JSON preserving integral-float sentinels for normalization.
-
-    Duplicate keys, NaN/Infinity constants, integers outside the safe exact
-    range, and malformed JSON are refused with stable codes.
-    """
+    """Parse strict JSON with bounded, lossless numeric scalars."""
 
     try:
         return json.loads(
             text,
             object_pairs_hook=_reject_duplicate_keys,
-            parse_float=_parse_float,
-            parse_int=_parse_int,
+            parse_float=parse_number,
+            parse_int=parse_number,
             parse_constant=_parse_constant,
         )
-    except _DuplicateKey as exc:
-        _refuse(f"duplicate-json-key:{exc.args[0]}")
-    except _ForbiddenNumber as exc:
+    except _DuplicateKey:
+        _refuse("duplicate-json-key")
+    except JsonNumberError as exc:
         _refuse(exc.code)
     except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         del exc
         _refuse("malformed-json")
-
-
-def normalize_marked_numbers(value: object, *, root_path: str) -> object:
-    """Normalize a parsed tree, refusing nonintegral floats with stable paths."""
-
-    return _normalize_value(value, root_path)
 
 
 def strict_json_bytes(data: bytes) -> object:
@@ -258,7 +190,7 @@ def strict_json_bytes(data: bytes) -> object:
         text = data.decode("utf-8", errors="strict")
     except UnicodeDecodeError:
         _refuse("invalid-utf8")
-    return normalize_marked_numbers(strict_json_text(text), root_path="")
+    return strict_json_text(text)
 
 
 def _decode_source_utf8(data: bytes, label: str) -> str:
@@ -277,9 +209,8 @@ def _parse_labeled_json(text: str, label: str) -> object:
         return strict_json_text(text)
     except TapirSourceError as exc:
         code = exc.code
-        if code.startswith("duplicate-json-key:") or code == "malformed-json":
-            kind, _, detail = code.partition(":")
-            _refuse(f"{kind}:{label}:{detail}")
+        if code in {"duplicate-json-key", "malformed-json"}:
+            _refuse(f"{code}:{label}")
         raise
 
 
@@ -313,7 +244,7 @@ def _consume_envelope(data: bytes, prefix: bytes, container: str, label: str) ->
         _refuse(f"input-envelope-container:{label}")
     if container == "{" and type(value) is not dict:
         _refuse(f"input-envelope-container:{label}")
-    return normalize_marked_numbers(value, root_path="")
+    return value
 
 
 def parse_command_definitions(data: bytes) -> list[Any]:
@@ -612,11 +543,17 @@ def _validate_snapshot_semantics(
         raise TapirSnapshotMetadataError("invalid_snapshot_commands") from exc
 
 
+def _canonical_snapshot_bytes(document: dict[str, Any]) -> bytes:
+    return (json.dumps(document, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode(
+        "utf-8"
+    )
+
+
 def _validate_document_root(payload: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
     """Validate one canonical serialized snapshot document end to end.
 
     Requires the exact top-level key set, byte-identical canonical
-    serialization (rejecting noncanonical floats or formatting), typed
+    serialization (rejecting noncanonical numbers or formatting), typed
     containers, ElementType projection consistency, validated metadata with
     its distribution-specific provenance pins. Registry closure is applied by
     the calling reader through :func:`load_provider_snapshot`.
@@ -632,7 +569,7 @@ def _validate_document_root(payload: bytes) -> tuple[dict[str, Any], dict[str, A
         _metadata_refuse("unexpected_snapshot_keys")
     root_mapping = cast(dict[str, Any], root)
     try:
-        canonical = (json.dumps(root_mapping, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        canonical = _canonical_snapshot_bytes(root_mapping)
     except (TypeError, ValueError) as exc:
         raise TapirSnapshotMetadataError("noncanonical_snapshot_bytes") from exc
     if canonical != payload:
@@ -802,7 +739,7 @@ def _command_record(
         _refuse("command-shape")
     name = _validate_command_name(entry["name"])
     if name in commands:
-        _refuse(f"duplicate-command:{name}")
+        _refuse("duplicate-command")
     description = entry["description"]
     if (
         type(description) is not str
@@ -819,22 +756,16 @@ def _command_record(
         validate_semver(version)
         above_provider = compare_semver(version, provider_version) > 0
     except SemverValidationError as exc:
-        raise TapirSourceError(f"invalid-command-version:{name}") from exc
+        raise TapirSourceError("invalid-command-version") from exc
     if above_provider:
-        _refuse(f"command-version-above-provider:{name}")
+        _refuse("command-version-above-provider")
     record: dict[str, Any] = {
         "category": category_name,
         "description": description,
         "version": version,
     }
-    if entry["inputScheme"] is not None:
-        record["parameters"] = _normalize_value(entry["inputScheme"], f"{name}.parameters")
-    else:
-        record["parameters"] = None
-    if entry["outputScheme"] is not None:
-        record["returns"] = _normalize_value(entry["outputScheme"], f"{name}.returns")
-    else:
-        record["returns"] = None
+    record["parameters"] = entry["inputScheme"]
+    record["returns"] = entry["outputScheme"]
     record["api"] = PROVIDER_IDENTITY
     record["name"] = name
     return record
@@ -844,17 +775,17 @@ def _pointer_target(ref: str) -> str:
     """Decode one single-token local JSON pointer, refusing any other shape."""
 
     if not ref.startswith("#/"):
-        _refuse(f"external-reference:{ref!r}")
+        _refuse("external-reference")
     token = ref[2:]
     if not token or "/" in token:
-        _refuse(f"invalid-json-pointer:{ref}")
+        _refuse("invalid-json-pointer")
     decoded: list[str] = []
     index = 0
     while index < len(token):
         character = token[index]
         if character == "~":
             if index + 1 >= len(token) or token[index + 1] not in ("0", "1"):
-                _refuse(f"invalid-json-pointer:{ref}")
+                _refuse("invalid-json-pointer")
             decoded.append("/" if token[index + 1] == "1" else "~")
             index += 2
             continue
@@ -870,7 +801,7 @@ def _collect_refs(node: object, targets: set[str]) -> None:
         for key, child in cast(dict[str, Any], node).items():
             if key == "$ref":
                 if type(child) is not str:
-                    _refuse(f"external-reference:{child!r}")
+                    _refuse("external-reference")
                 targets.add(_pointer_target(child))
                 continue
             _collect_refs(child, targets)
@@ -885,16 +816,11 @@ def _validate_ref_closure(
     """Require every local ``$ref`` to close inside the shared definitions."""
 
     definition_names = frozenset(common_schemas)
-    roots: list[tuple[str, object]] = [
-        *(("command", payload) for payload in commands.values()),
-        *((name, schema) for name, schema in common_schemas.items()),
-    ]
-    for origin, payload in roots:
+    for payload in (*commands.values(), *common_schemas.values()):
         targets: set[str] = set()
         _collect_refs(payload, targets)
-        missing = sorted(target for target in targets if target not in definition_names)
-        if missing:
-            _refuse(f"dangling-reference:{origin}:{missing[0]}")
+        if targets - definition_names:
+            _refuse("dangling-reference")
 
 
 def _common_schemas_document(raw_common: object) -> tuple[dict[str, Any], list[str]]:
@@ -907,9 +833,7 @@ def _common_schemas_document(raw_common: object) -> tuple[dict[str, Any], list[s
         _clean_text(name, "common-schema-shape", maximum=MAX_NAME_LENGTH)
         if not isinstance(schema, dict):
             _refuse("common-schema-shape")
-    common_schemas = {
-        name: _normalize_value(schema, f"common.{name}") for name, schema in common_raw.items()
-    }
+    common_schemas = common_raw
     element_types_schema = common_schemas.get(ELEMENT_TYPES_SOURCE_SCHEMA)
     element_types = (
         element_types_schema.get("enum") if isinstance(element_types_schema, dict) else None
@@ -1053,11 +977,19 @@ def transform_inputs(
 def serialize_tapir_snapshot(document: dict[str, Any]) -> bytes:
     """Emit canonical deterministic bytes validated through the immutable registry."""
 
+    payload, _snapshot = serialize_validated_tapir_snapshot(document)
+    return payload
+
+
+def serialize_validated_tapir_snapshot(
+    document: dict[str, Any],
+) -> tuple[bytes, ProviderSnapshot]:
+    """Build the canonical payload and its already-validated immutable registry."""
+
     try:
-        text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
-        payload = text.encode("utf-8")
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
-        _refuse(f"document-envelope:{type(exc).__name__}")
+        payload = _canonical_snapshot_bytes(document)
+    except (TypeError, ValueError):
+        _refuse("document-envelope")
     if len(payload) > SNAPSHOT_MAX_BYTES:
         _refuse("snapshot-size")
     try:
@@ -1078,15 +1010,7 @@ def serialize_tapir_snapshot(document: dict[str, Any]) -> bytes:
         )
     except SchemaRegistryError as exc:
         _refuse(f"validation-failed:{exc.code}")
-    expected_commands = len(document["commands"])
-    if (
-        snapshot.command_count != expected_commands
-        or len(snapshot.capability_ids) != expected_commands
-        or snapshot.definition_count != len(document["common_schemas"])
-        or snapshot.provider_version != provider_version
-    ):
-        _refuse("snapshot-identity-mismatch")
-    return payload
+    return payload, snapshot
 
 
 __all__ = [
@@ -1126,12 +1050,12 @@ __all__ = [
     "identity_from_metadata",
     "load_packaged_identity",
     "load_tapir_identity",
-    "normalize_marked_numbers",
     "parse_command_definitions",
     "parse_common_schema_definitions",
     "require_distribution",
     "require_packaged_provenance",
     "serialize_tapir_snapshot",
+    "serialize_validated_tapir_snapshot",
     "sha256_hex",
     "snapshot_metadata",
     "strict_json_bytes",
