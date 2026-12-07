@@ -99,8 +99,8 @@ For a TestPyPI rehearsal, dispatch from `master` with `mode=testpypi`, set `ref`
 - Never move, replace, or delete a stable release tag.
 - After any possible PyPI or GitHub mutation, use **Re-run failed jobs** on the same workflow run (`gh run rerun RUN_ID --failed`). This preserves successful job outputs and retained artifacts while rerunning failed jobs and their downstream dependents, including a previously skipped GitHub Release job.
 - Do not use **Re-run all jobs** for this recovery. A full rerun preserves the run ID, source SHA, and ref, but reruns the build and removes or replaces Actions artifacts from the earlier attempt; it therefore does not preserve the artifact ID or archive digest.
-- Start a new dispatch only when no external mutation could have occurred in the earlier run.
-- If the same run or its artifact has expired after partial publication, stop and reconcile the external PyPI and GitHub state manually. Do not rebuild and continue automatically.
+- Start a new dispatch only when no external mutation could have occurred in the earlier run. A new artifact build requires a verifiably empty target package index for its exact version.
+- A rerun without its original immutable artifact fails closed, even if the build failed before the artifact was created. If no external mutation could have occurred, start a new dispatch instead; otherwise recover the original bytes and reconcile the external PyPI and GitHub state manually. Do not rebuild after possible publication.
 - A rerun must supply the same body embedded in the original dispatch event. A changed body fails reconciliation against the existing transaction marker without mutating the release.
 
 The workflow creates the GitHub Release as a draft, reconciles its exact assets, and publishes it only after PyPI contains the exact artifact set. Existing exact PyPI files and an exact already-published GitHub Release are idempotent success states.
