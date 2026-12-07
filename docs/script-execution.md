@@ -39,6 +39,15 @@ print("Read product information")
 result = {"product": product, "port": port}
 ```
 
+## Native command reliability checks
+
+Two built-in commands have targeted checks for known Archicad crash inputs:
+
+- `GetPropertyValuesOfElements` requires explicit `elements` and `properties` arrays of valid GUID wrappers. When elements are nonempty, properties must not be empty. Use `GetPropertyIds` or `GetAllPropertyIdsOfElements` to obtain property IDs.
+- For nonempty `GetComponentsOfElements` requests, the wrapper first calls the native `GetTypesOfElements` on the selected instance. The entire batch is refused unless every requested GUID has a verified component-capable type. Filter out unsupported types and unverified elements before requesting components. Hosts without a usable native type lookup (including older Archicad versions) cannot run nonempty batches through this native wrapper. If installed, a Tapir version with its own component-header guard (e.g. 2.0.1) is an explicit alternative via `archicad.tapir("GetComponentsOfElements", parameters)`; there is no automatic fallback.
+
+Refusals are reported as actionable script runtime errors before the guarded target command is sent. These checks are independent of schema documentation, Tapir availability and version discovery. They do not constitute a general command authorization allowlist or guarantee host safety: the type lookup and component request are not atomic, and arbitrary Python or direct HTTP can bypass the wrapper.
+
 ## Result contract
 
 The tool returns a `ScriptResult` with these fields:

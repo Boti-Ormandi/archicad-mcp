@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
-import socket
 import sys
 import time
-from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from aiohttp import web
 
 from archicad_mcp.scripting import worker as worker_module
 from archicad_mcp.scripting.executor import ScriptExecutor
@@ -20,41 +17,6 @@ from archicad_mcp.scripting.executor import ScriptExecutor
 @pytest.fixture
 def executor() -> ScriptExecutor:
     return ScriptExecutor()
-
-
-@pytest.fixture
-async def fake_archicad_port() -> AsyncIterator[int]:
-    async def handle(request: web.Request) -> web.Response:
-        payload = await request.json()
-        command = payload["command"]
-        if command == "API.GetProductInfo":
-            return web.json_response({"succeeded": True, "result": {"version": "test-version"}})
-        if command == "API.ExecuteAddOnCommand":
-            parameters = payload["parameters"]["addOnCommandParameters"]
-            return web.json_response(
-                {"succeeded": True, "result": {"addOnCommandResponse": {"echo": parameters}}}
-            )
-        return web.json_response(
-            {"succeeded": False, "error": {"code": 1, "message": "unexpected command"}}
-        )
-
-    app = web.Application()
-    app.router.add_post("/", handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("127.0.0.1", 0))
-    sock.listen(128)
-    sock.setblocking(False)
-    port = int(sock.getsockname()[1])
-    site = web.SockSite(runner, sock)
-    await site.start()
-    try:
-        yield port
-    finally:
-        await runner.cleanup()
 
 
 async def test_ordinary_result_async_execution_and_full_imports(executor: ScriptExecutor) -> None:
@@ -286,18 +248,3 @@ def test_worker_rejects_nonstandard_request_constants(
     assert len(emitted) == 1
     assert emitted[0]["success"] is False
     assert emitted[0]["error_code"] == "worker_protocol"
-
-
-async def test_worker_uses_fresh_loopback_archicad_connection(
-    executor: ScriptExecutor,
-    fake_archicad_port: int,
-) -> None:
-    script = """
-native = await archicad.command("GetProductInfo")
-tapir = await archicad.tapir("Echo", {"value": 7})
-result = {"version": native["version"], "echo": tapir["echo"]}
-"""
-    response = await executor.run(script, fake_archicad_port, timeout_seconds=5)
-
-    assert response.success is True
-    assert response.result == {"version": "test-version", "echo": {"value": 7}}

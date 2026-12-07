@@ -11,6 +11,7 @@ from typing import Any
 
 import aiohttp
 import pytest
+from aiohttp import web
 from mcp.client import Client
 
 from archicad_mcp import cli as cli_module
@@ -20,6 +21,7 @@ from archicad_mcp.core.manager import ConnectionManager
 from archicad_mcp.schemas import updater as upd
 from archicad_mcp.schemas.cache import SchemaCache
 from archicad_mcp.schemas.github_release import FetchOutcome
+from tests.loopback import loopback
 from tests.unit.test_direct_updater import FakeGitHub, routes_for
 
 
@@ -394,27 +396,129 @@ async def test_official_client_legacy_mode_negotiates_earlier_protocol(
 
 
 @pytest.mark.asyncio
-async def test_execute_script_response_remains_structured(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ConnectionManager, "scan_and_connect", _one_local_instance)
+async def test_execute_script_prevents_native_crash_inputs_over_real_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wall = {"elementId": {"guid": "abcdef01-1234-0000-0000-1234567890ab"}}
+    line = {"elementId": {"guid": "00000000-0000-0000-0000-000000000022"}}
+    property_id = {"propertyId": {"guid": "00000000-0000-0000-0000-000000000033"}}
+    component_id = {"guid": "00000000-0000-0000-0000-000000000044"}
+    property_params = {"elements": [wall], "properties": [property_id]}
+    empty_properties = {"elements": [wall], "properties": []}
+    mixed_components = {"elements": [wall, line]}
+    valid_components = {"elements": [wall]}
+    wall_type = {"typeOfElement": {**wall, "elementType": "Wall"}}
+    property_result = {
+        "propertyValuesForElements": [
+            {
+                "propertyValues": [
+                    {"propertyValue": {"type": "string", "status": "normal", "value": "Wall A"}}
+                ]
+            }
+        ]
+    }
+    component_result = {
+        "componentsOfElements": [
+            {"elementComponents": [{"elementComponentId": {**wall, "componentId": component_id}}]}
+        ]
+    }
+    tapir_property = {"propertyValuesForElements": [{"propertyValues": []}]}
+    tapir_component = {
+        "componentsOfElements": [
+            {"elementComponents": []},
+            {"error": {"code": 1, "message": "Line has no components"}},
+        ]
+    }
+    product = {"version": "test-version"}
+    requests: list[dict[str, Any]] = []
 
-    async with Client(server_module.create_server()) as client:
-        response = await client.call_tool(
-            "execute_script",
-            {"port": 19723, "script": "result = {'answer': 42}"},
-        )
-        invalid_type = await client.call_tool(
-            "execute_script",
-            {"port": 19723, "script": "result = 1", "timeout_seconds": True},
-        )
-        invalid_range = await client.call_tool(
-            "execute_script",
-            {"port": 19723, "script": "result = 1", "timeout_seconds": 0},
-        )
+    async def respond(payload: dict[str, Any]) -> web.Response:
+        match payload["command"]:
+            case "API.GetTypesOfElements":
+                rows = [wall_type]
+                if payload["parameters"] == mixed_components:
+                    rows.append({"error": {"code": 1, "message": "Element not supported"}})
+                result = {"typesOfElements": rows}
+            case "API.GetPropertyValuesOfElements":
+                result = property_result
+            case "API.GetComponentsOfElements":
+                result = component_result
+            case "API.GetProductInfo":
+                result = product
+            case "API.ExecuteAddOnCommand":
+                name = payload["parameters"]["addOnCommandId"]["commandName"]
+                result = {
+                    "addOnCommandResponse": {
+                        "GetPropertyValuesOfElements": tapir_property,
+                        "GetComponentsOfElements": tapir_component,
+                    }[name]
+                }
+            case _:
+                return web.Response(status=500)
+        return web.json_response({"succeeded": True, "result": result})
+
+    async with loopback(respond, requests) as port:
+
+        async def register(manager: ConnectionManager) -> None:
+            manager.connections[port] = ArchicadConnection(
+                port, manager.session, {"version": "test"}
+            )
+
+        monkeypatch.setattr(ConnectionManager, "scan_and_connect", register)
+        async with Client(server_module.create_server()) as client:
+            for name, params, reason, expected_requests in [
+                ("GetPropertyValuesOfElements", empty_properties, "GetPropertyIds", []),
+                (
+                    "API.GetComponentsOfElements",
+                    mixed_components,
+                    "Tapir",
+                    [{"command": "API.GetTypesOfElements", "parameters": mixed_components}],
+                ),
+            ]:
+                response = await client.call_tool(
+                    "execute_script",
+                    {
+                        "port": port,
+                        "script": f"result = await archicad.command({name!r}, {params!r})",
+                    },
+                )
+                assert not response.is_error
+                failure = response.structured_content
+                assert failure is not None
+                assert failure["success"] is False
+                assert failure["result"] is None
+                assert failure["error_code"] == "runtime_error"
+                assert "Line 1: CommandError:" in failure["error"]
+                assert f"{name.removeprefix('API.')} was not sent" in failure["error"]
+                assert reason in failure["error"]
+                assert requests == expected_requests
+
+            script = f"""
+properties = await archicad.command("API.GetPropertyValuesOfElements", {{"elements": ({wall!r},), "properties": ({property_id!r},)}})
+components = await archicad.command("GetComponentsOfElements", {valid_components!r})
+product = await archicad.command("GetProductInfo")
+tapir_property = await archicad.tapir("GetPropertyValuesOfElements", {empty_properties!r})
+tapir_component = await archicad.tapir("GetComponentsOfElements", {mixed_components!r})
+result = [properties, components, product, tapir_property, tapir_component]
+"""
+            response = await client.call_tool("execute_script", {"port": port, "script": script})
+            invalid_type = await client.call_tool(
+                "execute_script", {"port": port, "script": "result = 1", "timeout_seconds": True}
+            )
+            invalid_range = await client.call_tool(
+                "execute_script", {"port": port, "script": "result = 1", "timeout_seconds": 0}
+            )
 
     assert not response.is_error
     assert response.structured_content is not None
     assert response.structured_content["success"] is True
-    assert response.structured_content["result"] == {"answer": 42}
+    assert response.structured_content["result"] == [
+        property_result,
+        component_result,
+        product,
+        tapir_property,
+        tapir_component,
+    ]
     assert response.structured_content["stdout"] == ""
     assert response.structured_content["stderr"] == ""
     assert response.structured_content["error"] is None
@@ -423,6 +527,26 @@ async def test_execute_script_response_remains_structured(monkeypatch: pytest.Mo
     assert isinstance(response.structured_content["execution_time_ms"], int)
     assert invalid_type.is_error
     assert invalid_range.is_error
+    assert requests == [
+        {"command": "API.GetTypesOfElements", "parameters": mixed_components},
+        {"command": "API.GetPropertyValuesOfElements", "parameters": property_params},
+        {"command": "API.GetTypesOfElements", "parameters": valid_components},
+        {"command": "API.GetComponentsOfElements", "parameters": valid_components},
+        {"command": "API.GetProductInfo", "parameters": {}},
+        *[
+            {
+                "command": "API.ExecuteAddOnCommand",
+                "parameters": {
+                    "addOnCommandId": {"commandNamespace": "TapirCommand", "commandName": name},
+                    "addOnCommandParameters": params,
+                },
+            }
+            for name, params in [
+                ("GetPropertyValuesOfElements", empty_properties),
+                ("GetComponentsOfElements", mixed_components),
+            ]
+        ],
+    ]
 
 
 def test_console_entry_point_targets_cli() -> None:
